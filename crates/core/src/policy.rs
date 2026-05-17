@@ -88,7 +88,8 @@ impl Default for WarningThresholds {
 }
 
 pub fn load_policy(config: &Config, profile: &str) -> Result<(Policy, Option<PathBuf>)> {
-    let candidate_paths = policy_candidates(config, profile);
+    let candidate_profiles = profile_aliases(profile);
+    let candidate_paths = policy_candidates(config, &candidate_profiles);
     for path in &candidate_paths {
         if !path.exists() {
             continue;
@@ -108,24 +109,48 @@ pub fn load_policy(config: &Config, profile: &str) -> Result<(Policy, Option<Pat
     Ok((fallback, None))
 }
 
-fn policy_candidates(config: &Config, profile: &str) -> Vec<PathBuf> {
+fn policy_candidates(config: &Config, profiles: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let policy = config.scoring.policy.trim();
     if policy.is_empty() || policy == "default" {
-        paths.push(PathBuf::from(format!("policy-{profile}.yaml")));
-        paths.push(PathBuf::from(format!(
-            "examples/policies/policy-{profile}.yaml"
-        )));
+        for profile in profiles {
+            paths.push(PathBuf::from(format!("policy-{profile}.yaml")));
+            paths.push(PathBuf::from(format!(
+                "examples/policies/policy-{profile}.yaml"
+            )));
+        }
     } else {
         let candidate = PathBuf::from(policy);
         if candidate.extension().is_some() {
             paths.push(candidate);
         } else {
-            paths.push(Path::new(policy).join(format!("policy-{profile}.yaml")));
-            paths.push(PathBuf::from(format!("policy-{profile}.yaml")));
+            for profile in profiles {
+                paths.push(Path::new(policy).join(format!("policy-{profile}.yaml")));
+                paths.push(PathBuf::from(format!("policy-{profile}.yaml")));
+            }
         }
     }
     paths
+}
+
+fn profile_aliases(profile: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let normalized = profile.trim().to_lowercase();
+    if normalized.is_empty() {
+        return vec!["nvidia-inference".to_string()];
+    }
+    aliases.push(normalized.clone());
+    if let Some(stripped) = normalized.strip_prefix("nvidia-") {
+        aliases.push(stripped.to_string());
+    } else if matches!(
+        normalized.as_str(),
+        "training" | "commissioning" | "inference"
+    ) {
+        aliases.push(format!("nvidia-{normalized}"));
+    }
+    aliases.sort();
+    aliases.dedup();
+    aliases
 }
 
 fn default_ready_threshold() -> u32 {
@@ -154,4 +179,23 @@ fn default_evidence_max_age() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_aliases;
+
+    #[test]
+    fn profile_aliases_expand_short_names() {
+        let aliases = profile_aliases("commissioning");
+        assert!(aliases.contains(&"commissioning".to_string()));
+        assert!(aliases.contains(&"nvidia-commissioning".to_string()));
+    }
+
+    #[test]
+    fn profile_aliases_expand_nvidia_prefix() {
+        let aliases = profile_aliases("nvidia-training");
+        assert!(aliases.contains(&"nvidia-training".to_string()));
+        assert!(aliases.contains(&"training".to_string()));
+    }
 }

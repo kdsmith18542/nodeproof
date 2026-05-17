@@ -850,7 +850,7 @@ nodeproof check node [--profile <PROFILE>] [--duration <DURATION>]
 Required behavior:
 
 - Run profile-selected readiness checks.
-- Use `nvidia-inference` as default profile.
+- Use effective config default profile when omitted (`nodeproof.default_profile`, defaulting to `nvidia-inference`).
 - Map result to the exit code contract in 16.7.
 - `--duration` controls long-running profiles (commissioning/burn-in patterns).
 
@@ -866,7 +866,7 @@ Required behavior:
 - Expose low-level check runners independently from full `check`.
 - Keep telemetry window duration parseable (for example `60s`, `5m`, `30m`).
 - Run a safe DCGM diagnostic level (`dcgmi diag -r 1`) when DCGM is available and convert result to pass/warn/fail style exit semantics.
-- Attach test evidence into run artifacts in later milestones.
+- Persist low-level test evidence into local run artifacts.
 
 #### `report`
 
@@ -959,8 +959,8 @@ Status legend:
 | Top-level command groups (`scan/check/test/report/score/runs/plugins/config`) | implemented | Present in CLI help. |
 | Global flags (`--config`, `--log-level`, `--log-format`) | implemented | Works across subcommands. |
 | `scan node --json` | implemented | Emits host-facts JSON payload. |
-| `check node --profile/--duration` | partial | Policy-aware weighted scoring is implemented with persisted runs/evidence, permission-aware exits, profile weight presets (`nvidia-inference`, `nvidia-training`, `commissioning`), policy-enforced hard-fail toggles, and evidence-freshness threshold handling; broader non-NVIDIA profile support is still evolving. |
-| `test nvidia dcgm` | partial | Runs DCGM availability + diagnostic verdict when tooling exists, now with JSON-aware status normalization plus text fallback parsing; still depends on host DCGM installation. |
+| `check node --profile/--duration` | partial | Policy-aware weighted scoring is implemented with persisted runs/evidence, permission-aware exits, profile defaults sourced from config, profile/policy alias handling (`training`/`nvidia-training`, `commissioning`/`nvidia-commissioning`), policy-enforced hard-fail toggles, and evidence-freshness threshold handling; broader non-NVIDIA profile support is still evolving. |
+| `test nvidia dcgm` | partial | Runs DCGM availability + diagnostic verdict when tooling exists, supports configured DCGM binary path/enabled flags, includes JSON-aware status normalization plus text fallback parsing, and now persists test evidence as a run artifact; still depends on host DCGM installation. |
 | `test nvidia telemetry-window --duration` | implemented | Samples telemetry window and returns structured summary + exit code. |
 | `report generate --format markdown|json --run --out` | partial | Run-store integration, structured report sections (including raw command summary appendix), SHA-256 hash metadata, redaction controls, schema metadata fields, support for `--run previous`, and optional local-key signatures (`--signing-key-env`) are implemented; full multi-profile report schema remains pending. |
 | Evidence metadata (hash/trust/parser/redaction flags) | implemented | Evidence items now carry trust level, parser version, SHA-256 summary hash, and redaction state in persisted run/report JSON. |
@@ -968,7 +968,7 @@ Status legend:
 | `runs list` / `runs compare` | implemented | Local run inventory and latest/previous comparison are available with JSON output mode. |
 | `plugins` | implemented | Returns plugin metadata with capability groups (`collector/test/scoring/report`). |
 | `config` | implemented | Prints resolved config plus per-value source attribution (`file` vs `default`) and override paths. |
-| Exit code contract (ready/degraded/risky/failed/unknown/error classes) | partial | Verdict codes 0-4 are wired in `check`/`score`; runtime/config failures are mapped to 5/6, and permission-denied paths now return 7 (including command error-chain classification). |
+| Exit code contract (ready/degraded/risky/failed/unknown/error classes) | partial | Verdict codes 0-4 are wired in `check`/`score` and low-level tests; runtime/config failures are mapped to 5/6 (including policy parse/read errors), and permission-denied paths return 7 (including command error-chain classification). |
 | Reserved `server`/`agent` groups | missing by design | Keep out of MVP acceptance scope. |
 
 ### 16.6 Example Usage

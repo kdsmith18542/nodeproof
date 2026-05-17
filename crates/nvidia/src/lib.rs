@@ -89,7 +89,11 @@ pub struct TelemetrySummary {
 }
 
 pub fn detect_inventory() -> NvidiaInventory {
-    let output = Command::new("nvidia-smi")
+    detect_inventory_with_bin("nvidia-smi")
+}
+
+pub fn detect_inventory_with_bin(nvidia_smi_bin: &str) -> NvidiaInventory {
+    let output = Command::new(nvidia_smi_bin)
         .args([
             "--query-gpu=name,driver_version,memory.total",
             "--format=csv,noheader,nounits",
@@ -130,7 +134,7 @@ pub fn detect_inventory() -> NvidiaInventory {
             memory_total_mb,
         });
     }
-    let cuda_version = detect_cuda_version().ok();
+    let cuda_version = detect_cuda_version_with_bin(nvidia_smi_bin).ok();
     NvidiaInventory {
         available: !gpus.is_empty(),
         gpus,
@@ -140,7 +144,11 @@ pub fn detect_inventory() -> NvidiaInventory {
 }
 
 pub fn detect_dcgm() -> DcgmStatus {
-    let output = Command::new("dcgmi").arg("--version").output();
+    detect_dcgm_with_bin("dcgmi")
+}
+
+pub fn detect_dcgm_with_bin(dcgmi_bin: &str) -> DcgmStatus {
+    let output = Command::new(dcgmi_bin).arg("--version").output();
     match output {
         Ok(output) if output.status.success() => DcgmStatus {
             available: true,
@@ -158,7 +166,11 @@ pub fn detect_dcgm() -> DcgmStatus {
 }
 
 pub fn run_dcgm_diagnostic() -> DcgmDiagnosticResult {
-    let output = Command::new("dcgmi")
+    run_dcgm_diagnostic_with_bin("dcgmi")
+}
+
+pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str) -> DcgmDiagnosticResult {
+    let output = Command::new(dcgmi_bin)
         .args(["diag", "-r", "1", "-j"])
         .output();
     let output = match output {
@@ -187,13 +199,13 @@ pub fn run_dcgm_diagnostic() -> DcgmDiagnosticResult {
     let (verdict, parsed_summary) = parse_dcgm_diagnostic_result(&combined);
     let summary = if output.status.success() {
         format!(
-            "dcgmi diag -r 1 completed ({:?}) - {parsed_summary}",
-            verdict
+            "{dcgmi_bin} diag -r 1 completed ({:?}) - {parsed_summary}",
+            verdict,
         )
     } else if permission_denied {
-        "dcgmi diag -r 1 failed due to permission denied".to_string()
+        format!("{dcgmi_bin} diag -r 1 failed due to permission denied")
     } else {
-        format!("dcgmi diag -r 1 failed ({parsed_summary})")
+        format!("{dcgmi_bin} diag -r 1 failed ({parsed_summary})")
     };
 
     DcgmDiagnosticResult {
@@ -206,6 +218,13 @@ pub fn run_dcgm_diagnostic() -> DcgmDiagnosticResult {
 }
 
 pub fn collect_telemetry_window(duration: Duration) -> Result<TelemetrySummary> {
+    collect_telemetry_window_with_bin(duration, "nvidia-smi")
+}
+
+pub fn collect_telemetry_window_with_bin(
+    duration: Duration,
+    nvidia_smi_bin: &str,
+) -> Result<TelemetrySummary> {
     let interval = Duration::from_secs(5);
     let mut temps = Vec::new();
     let mut powers = Vec::new();
@@ -213,7 +232,7 @@ pub fn collect_telemetry_window(duration: Duration) -> Result<TelemetrySummary> 
     let start = SystemTime::now();
 
     loop {
-        let sample = match telemetry_sample_once() {
+        let sample = match telemetry_sample_once(nvidia_smi_bin) {
             Ok(sample) => sample,
             Err(err) => {
                 return Ok(TelemetrySummary {
@@ -259,8 +278,8 @@ pub fn collect_telemetry_window(duration: Duration) -> Result<TelemetrySummary> 
     })
 }
 
-fn telemetry_sample_once() -> Result<(Option<f64>, Option<f64>, Option<f64>)> {
-    let output = Command::new("nvidia-smi")
+fn telemetry_sample_once(nvidia_smi_bin: &str) -> Result<(Option<f64>, Option<f64>, Option<f64>)> {
+    let output = Command::new(nvidia_smi_bin)
         .args([
             "--query-gpu=temperature.gpu,power.draw,utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -301,8 +320,8 @@ fn telemetry_sample_once() -> Result<(Option<f64>, Option<f64>, Option<f64>)> {
     ))
 }
 
-fn detect_cuda_version() -> Result<String> {
-    let output = Command::new("nvidia-smi").output()?;
+fn detect_cuda_version_with_bin(nvidia_smi_bin: &str) -> Result<String> {
+    let output = Command::new(nvidia_smi_bin).output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
         if let Some(segment) = line.split("CUDA Version:").nth(1) {

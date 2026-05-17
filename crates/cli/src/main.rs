@@ -9,8 +9,9 @@ use nodeproof_core::{
     load_run, new_run, save_run, scan_local_node,
 };
 use nodeproof_nvidia::{
-    DcgmDiagnosticVerdict, TelemetrySummary, collect_telemetry_window, contains_permission_denied,
-    detect_dcgm, detect_inventory, plugin_info, run_dcgm_diagnostic,
+    DcgmDiagnosticVerdict, TelemetrySummary, collect_telemetry_window_with_bin,
+    contains_permission_denied, detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info,
+    run_dcgm_diagnostic_with_bin,
 };
 use nodeproof_report::render_run_markdown;
 use serde_json::{Map, Value, json};
@@ -92,8 +93,8 @@ enum ScanCommands {
 #[derive(Debug, Subcommand)]
 enum CheckCommands {
     Node {
-        #[arg(long, default_value = "nvidia-inference")]
-        profile: String,
+        #[arg(long)]
+        profile: Option<String>,
         #[arg(long)]
         duration: Option<String>,
     },
@@ -194,6 +195,10 @@ fn run() -> Result<()> {
         },
         Commands::Check { target } => match target {
             CheckCommands::Node { profile, duration } => {
+                let profile = profile.unwrap_or_else(|| config.nodeproof.default_profile.clone());
+                let nvidia_smi_enabled = config.plugins.nvidia.nvidia_smi.enabled;
+                let dcgm_enabled = config.plugins.nvidia.dcgm.enabled;
+                let dcgmi_bin = resolve_dcgmi_path(&config);
                 let scan = scan_local_node(&config);
                 let mut run = new_run(scan.node, profile.clone());
                 let (policy, policy_path) = load_policy(&config, &profile)?;
@@ -248,7 +253,21 @@ fn run() -> Result<()> {
                         run.started_at.clone(),
                         "inferred",
                     ));
-                    let telemetry = collect_telemetry_window(parsed_duration)?;
+                    let telemetry = if nvidia_smi_enabled {
+                        collect_telemetry_window_with_bin(parsed_duration, "nvidia-smi")?
+                    } else {
+                        TelemetrySummary {
+                            available: false,
+                            duration_seconds: parsed_duration.as_secs(),
+                            sample_count: 0,
+                            temperature_min_c: None,
+                            temperature_max_c: None,
+                            temperature_avg_c: None,
+                            power_avg_w: None,
+                            utilization_avg_pct: None,
+                            error: Some("nvidia-smi collection disabled by config".to_string()),
+                        }
+                    };
                     telemetry_summary = Some(telemetry.clone());
                     run.evidence.push(EvidenceItem::new(
                         "nvidia.telemetry-window",
@@ -333,8 +352,36 @@ fn run() -> Result<()> {
                         remediation: Some("Enable plugins.nvidia in nodeproof.yaml".to_string()),
                     });
                     Verdict::Unknown
+                } else if !nvidia_smi_enabled {
+                    run.findings.push(Finding {
+                        id: "nvidia-smi-disabled".to_string(),
+                        severity: FindingSeverity::Warning,
+                        category: "plugins".to_string(),
+                        title: "NVIDIA inventory collector disabled".to_string(),
+                        detail: "plugins.nvidia.nvidia_smi.enabled=false; inventory checks were skipped."
+                            .to_string(),
+                        remediation: Some(
+                            "Enable plugins.nvidia.nvidia_smi.enabled to run inventory and telemetry checks."
+                                .to_string(),
+                        ),
+                    });
+                    run.score_breakdown = vec![
+                        build_category("GPU detection and inventory", profile_weights.inventory, 0),
+                        build_category("Driver/runtime compatibility", profile_weights.driver, 0),
+                        build_category("DCGM health/diagnostics", profile_weights.dcgm, 0),
+                        build_category("Thermal stability", profile_weights.thermal, 0),
+                        build_category("Power stability", profile_weights.power, 0),
+                        build_category("Memory/ECC/error indicators", profile_weights.memory, 0),
+                        build_category("Container/workload access", profile_weights.container, 0),
+                        build_category(
+                            "Evidence completeness/freshness",
+                            profile_weights.evidence,
+                            evidence_category_score(run.evidence.len()),
+                        ),
+                    ];
+                    Verdict::Unknown
                 } else {
-                    let inventory = detect_inventory();
+                    let inventory = detect_inventory_with_bin("nvidia-smi");
                     let gpu_available = inventory.available;
                     let driver_ok = gpu_available
                         && inventory
@@ -450,7 +497,14 @@ fn run() -> Result<()> {
                             }
                         }
 
-                        let dcgm = detect_dcgm();
+                        let dcgm = if dcgm_enabled {
+                            detect_dcgm_with_bin(&dcgmi_bin)
+                        } else {
+                            nodeproof_nvidia::DcgmStatus {
+                                available: false,
+                                detail: "dcgm checks disabled by config".to_string(),
+                            }
+                        };
                         let dcgm_available = dcgm.available;
                         let mut dcgm_score = if dcgm_available {
                             100
@@ -467,7 +521,7 @@ fn run() -> Result<()> {
                         ));
                         run.evidence.push(EvidenceItem::new(
                             "command.dcgmi.version",
-                            "dcgmi --version",
+                            format!("{dcgmi_bin} --version"),
                             run.started_at.clone(),
                             "inferred",
                         ));
@@ -481,7 +535,7 @@ fn run() -> Result<()> {
                                 detail: dcgm.detail,
                                 remediation: None,
                             });
-                            let dcgm_diag = run_dcgm_diagnostic();
+                            let dcgm_diag = run_dcgm_diagnostic_with_bin(&dcgmi_bin);
                             run.evidence.push(EvidenceItem::new(
                                 "nvidia.dcgm.diagnostic",
                                 dcgm_diag.summary.clone(),
@@ -490,7 +544,7 @@ fn run() -> Result<()> {
                             ));
                             run.evidence.push(EvidenceItem::new(
                                 "command.dcgmi.diag",
-                                "dcgmi diag -r 1 -j",
+                                format!("{dcgmi_bin} diag -r 1 -j"),
                                 run.started_at.clone(),
                                 "inferred",
                             ));
@@ -759,15 +813,71 @@ fn run() -> Result<()> {
         Commands::Test { target } => match target {
             TestCommands::Nvidia { target } => match target {
                 NvidiaTestCommands::Dcgm => {
-                    let dcgm = detect_dcgm();
+                    let dcgmi_bin = resolve_dcgmi_path(&config);
+                    let dcgm =
+                        if config.plugins.nvidia.enabled && config.plugins.nvidia.dcgm.enabled {
+                            detect_dcgm_with_bin(&dcgmi_bin)
+                        } else {
+                            nodeproof_nvidia::DcgmStatus {
+                                available: false,
+                                detail: "dcgm test disabled by config".to_string(),
+                            }
+                        };
                     let diag_result = if dcgm.available {
-                        Some(run_dcgm_diagnostic())
+                        Some(run_dcgm_diagnostic_with_bin(&dcgmi_bin))
                     } else {
                         None
                     };
+                    let scan = scan_local_node(&config);
+                    let mut run = new_run(scan.node, "test-nvidia-dcgm".to_string());
+                    run.evidence.push(EvidenceItem::new(
+                        "command.dcgmi.version",
+                        format!("{dcgmi_bin} --version"),
+                        run.started_at.clone(),
+                        "inferred",
+                    ));
+                    run.evidence.push(EvidenceItem::new(
+                        "nvidia.dcgm",
+                        format!("available={}", dcgm.available),
+                        run.started_at.clone(),
+                        "trusted-tool",
+                    ));
+                    if let Some(diag) = &diag_result {
+                        run.evidence.push(EvidenceItem::new(
+                            "command.dcgmi.diag",
+                            format!("{dcgmi_bin} diag -r 1 -j"),
+                            run.started_at.clone(),
+                            "inferred",
+                        ));
+                        run.evidence.push(EvidenceItem::new(
+                            "nvidia.dcgm.diagnostic",
+                            diag.summary.clone(),
+                            run.started_at.clone(),
+                            "trusted-tool",
+                        ));
+                    }
+
+                    let run_verdict = if let Some(diag) = &diag_result {
+                        match diag.verdict {
+                            DcgmDiagnosticVerdict::Pass => Verdict::Ready,
+                            DcgmDiagnosticVerdict::Warn => Verdict::Degraded,
+                            DcgmDiagnosticVerdict::Fail => Verdict::Failed,
+                            DcgmDiagnosticVerdict::Unknown => Verdict::Unknown,
+                        }
+                    } else if dcgm.available {
+                        Verdict::Ready
+                    } else {
+                        Verdict::Unknown
+                    };
+
+                    complete_run(&mut run, None, run_verdict.clone());
+                    let run_path = save_run(&config, &run)?;
+
                     let payload = json!({
-                        "dcgm_status": dcgm,
-                        "diagnostic": diag_result,
+                        "dcgm_status": &dcgm,
+                        "diagnostic": &diag_result,
+                        "run_id": run.id,
+                        "saved_run": run_path.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&payload)?);
 
@@ -802,8 +912,59 @@ fn run() -> Result<()> {
                 NvidiaTestCommands::TelemetryWindow { duration } => {
                     let duration = parse_duration(&duration)
                         .with_context(|| "invalid --duration format (example: 120s, 5m)")?;
-                    let summary = collect_telemetry_window(duration)?;
-                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                    let summary = if config.plugins.nvidia.enabled
+                        && config.plugins.nvidia.nvidia_smi.enabled
+                    {
+                        collect_telemetry_window_with_bin(duration, "nvidia-smi")?
+                    } else {
+                        TelemetrySummary {
+                            available: false,
+                            duration_seconds: duration.as_secs(),
+                            sample_count: 0,
+                            temperature_min_c: None,
+                            temperature_max_c: None,
+                            temperature_avg_c: None,
+                            power_avg_w: None,
+                            utilization_avg_pct: None,
+                            error: Some("telemetry test disabled by config".to_string()),
+                        }
+                    };
+                    let scan = scan_local_node(&config);
+                    let mut run = new_run(scan.node, "test-nvidia-telemetry-window".to_string());
+                    run.evidence.push(EvidenceItem::new(
+                        "command.nvidia-smi.telemetry",
+                        "nvidia-smi --query-gpu=temperature.gpu,power.draw,utilization.gpu --format=csv,noheader,nounits",
+                        run.started_at.clone(),
+                        "inferred",
+                    ));
+                    run.evidence.push(EvidenceItem::new(
+                        "nvidia.telemetry-window",
+                        format!(
+                            "available={}, samples={}, duration_seconds={}",
+                            summary.available, summary.sample_count, summary.duration_seconds
+                        ),
+                        run.started_at.clone(),
+                        "observed-telemetry",
+                    ));
+                    complete_run(
+                        &mut run,
+                        None,
+                        if summary.available {
+                            Verdict::Ready
+                        } else {
+                            Verdict::Unknown
+                        },
+                    );
+                    let run_path = save_run(&config, &run)?;
+
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "summary": &summary,
+                            "run_id": run.id,
+                            "saved_run": run_path.display().to_string(),
+                        }))?
+                    );
                     if summary
                         .error
                         .as_ref()
@@ -1010,6 +1171,15 @@ fn describe_config_path(path: &ConfigPath) -> String {
     match path {
         ConfigPath::Defaults => "defaults".to_string(),
         ConfigPath::File(path) => path.display().to_string(),
+    }
+}
+
+fn resolve_dcgmi_path(config: &nodeproof_core::Config) -> String {
+    let configured = config.plugins.nvidia.dcgm.dcgmi_path.trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        "dcgmi".to_string()
+    } else {
+        configured.to_string()
     }
 }
 
@@ -1502,6 +1672,8 @@ fn classify_error_code(err: &anyhow::Error) -> i32 {
     }
     if message.contains("failed to parse yaml config")
         || message.contains("failed to read config")
+        || message.contains("failed reading policy")
+        || message.contains("failed parsing policy")
         || message.contains("invalid --duration format")
     {
         return 6;
