@@ -1,0 +1,4 @@
+/target
+/.nodeproof
+/reports
+*.log
