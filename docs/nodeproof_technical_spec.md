@@ -9,6 +9,58 @@
 
 ---
 
+## 0. Status Addendum — December 2026 (read this first)
+
+This spec was written aspirationally (May 2026). The implementation is a **single-node CLI at
+~65–70% of MVP**. §16.5 (CLI Gap Check) remains the closest tracker; this addendum
+summarises reality so the spec is not misread as shipped.
+
+### 0.1 What is real (works today, tested with `cargo test`, 12 unit tests)
+
+- `scan`, `check`, `test`, `report`, `score`, `runs`, `plugins`, `config` command groups.
+- Policy-weighted scoring with per-profile weights, hard-fail rules, evidence-freshness
+  thresholds, and exit-code contract 0–7 (`crates/cli`, `crates/core/policy.rs`).
+- DCGM wrapper: detect, `dcgmi diag -r 1`, JSON-aware verdict parsing + text fallback,
+  offline parsing via `test nvidia dcgm --input` with golden sample
+  (`testdata/dcgm-diag-sample.json`).
+- `nvidia-smi` inventory + telemetry-window sampling (min/max/avg).
+- Reports: Markdown + JSON, SHA-256 hash, optional local-key signature
+  (`--signing-key-env`), redaction (`hostnames,serials,usernames,ips`),
+  `latest`/`previous` selectors.
+- Run persistence as **flat JSON files** (`.nodeproof/data/runs/`). There is no database.
+
+### 0.2 What is stubbed or placeholder
+
+- `server` and `agent` subcommands print "planned for a later milestone" and do nothing else.
+- `Memory/ECC/error indicators` scoring category exists, but **no ECC, retired-page, row-remap,
+  or XID parsing** is implemented — scores are placeholders.
+- Container GPU access emits an explicit `container-access-unchecked` finding with a fixed
+  placeholder score (80). **No real container smoke test is executed.**
+- `render_scan_markdown` in `crates/report` still contains "scoring not implemented yet" text
+  (stale; scoring lives in the `check` path).
+
+### 0.3 What is not started (spec-only, no code, no dependencies)
+
+- SQLite (§20, §25.6) and PostgreSQL (§8.2): no `rusqlite`/`sqlx` in the tree.
+- NCCL single/multi-node tests (§11.5): config key only, nothing executes.
+- Kubernetes and Slurm adapters (§13), Prometheus/DCGM Exporter ingest (§13.3),
+  Redfish/IPMI, NVML direct integration.
+- API server (§19), web dashboard (§7, §26.3), agent mode (§7.2).
+- HTML/PDF report formats (§17.4); Markdown + JSON only.
+- WASM/gRPC/Python external plugin SDK (§10.4): compile-time modules only, NVIDIA-only.
+
+### 0.4 Competition note (added Dec 2026)
+
+The free tier of the competitive landscape hardened since this spec was drafted: DCGM Exporter
+gives away metrics, and CoreWeave Mission Control gives away fleet health to its own customers.
+NodeProof does not compete on metrics collection — it competes on **portable verdicts**:
+policy-weighted scores, deterministic exit codes, and signed evidence packs that work without a
+Prometheus stack, without a cloud account, and air-gapped. If a feature does not serve that
+wedge, it does not belong in the OSS core (see PIVOT_PLAN.md, open-core path: free CLI →
+paid fleet dashboard + signed PDFs + private plugins + support).
+
+---
+
 ## 1. Executive Summary
 
 NodeProof is a lightweight, modular readiness verification and evidence-reporting platform for compute infrastructure. Its first release targets NVIDIA GPU nodes because NVIDIA has the strongest current datacenter AI footprint and the most mature low-level diagnostic and telemetry stack through DCGM, DCGM Exporter, nvidia-smi, NVML, NCCL, and related tooling.
@@ -857,7 +909,7 @@ Required behavior:
 #### `test`
 
 ```text
-nodeproof test nvidia dcgm
+nodeproof test nvidia dcgm [--input <PATH>]
 nodeproof test nvidia telemetry-window [--duration <DURATION>]
 ```
 
@@ -867,6 +919,7 @@ Required behavior:
 - Keep telemetry window duration parseable (for example `60s`, `5m`, `30m`).
 - Run a safe DCGM diagnostic level (`dcgmi diag -r 1`) when DCGM is available and convert result to pass/warn/fail style exit semantics.
 - Persist low-level test evidence into local run artifacts.
+- Support optional offline DCGM parsing from an input file (`--input`) for deterministic verification workflows.
 
 #### `report`
 
@@ -959,16 +1012,16 @@ Status legend:
 | Top-level command groups (`scan/check/test/report/score/runs/plugins/config`) | implemented | Present in CLI help. |
 | Global flags (`--config`, `--log-level`, `--log-format`) | implemented | Works across subcommands. |
 | `scan node --json` | implemented | Emits host-facts JSON payload. |
-| `check node --profile/--duration` | partial | Policy-aware weighted scoring is implemented with persisted runs/evidence, permission-aware exits, profile defaults sourced from config, profile/policy alias handling (`training`/`nvidia-training`, `commissioning`/`nvidia-commissioning`), policy-enforced hard-fail toggles, and evidence-freshness threshold handling; broader non-NVIDIA profile support is still evolving. |
-| `test nvidia dcgm` | partial | Runs DCGM availability + diagnostic verdict when tooling exists, supports configured DCGM binary path/enabled flags, includes JSON-aware status normalization plus text fallback parsing, and now persists test evidence as a run artifact; still depends on host DCGM installation. |
+| `check node --profile/--duration` | partial | Policy-aware weighted scoring is implemented with persisted runs/evidence, permission-aware exits, profile defaults sourced from config, profile/policy alias handling (`training`/`nvidia-training`, `commissioning`/`nvidia-commissioning`), host-only non-NVIDIA profile coverage (`cpu-baseline`/`host-baseline`), policy-enforced hard-fail toggles, and evidence-freshness threshold handling. |
+| `test nvidia dcgm` | partial | Runs DCGM availability + diagnostic verdict when tooling exists, supports configured DCGM binary path/enabled flags, includes JSON-aware status normalization plus text fallback parsing, persists test evidence as a run artifact, and supports offline diagnostic parsing via `--input`; live diagnostics still depend on host DCGM installation. |
 | `test nvidia telemetry-window --duration` | implemented | Samples telemetry window and returns structured summary + exit code. |
-| `report generate --format markdown|json --run --out` | partial | Run-store integration, structured report sections (including raw command summary appendix), SHA-256 hash metadata, redaction controls, schema metadata fields, support for `--run previous`, and optional local-key signatures (`--signing-key-env`) are implemented; full multi-profile report schema remains pending. |
+| `report generate --format markdown|json --run --out` | partial | Run-store integration, structured report sections (including raw command summary appendix), SHA-256 hash metadata, redaction controls, schema metadata fields (`profile_family`, `report_type`, `sections`), support for `--run previous`, and optional local-key signatures (`--signing-key-env`) are implemented; full multi-profile report schema evolution remains pending. |
 | Evidence metadata (hash/trust/parser/redaction flags) | implemented | Evidence items now carry trust level, parser version, SHA-256 summary hash, and redaction state in persisted run/report JSON. |
 | `score latest` | implemented | Reads latest persisted run, prints verdict/score summary plus category breakdown, and returns mapped exit code. |
 | `runs list` / `runs compare` | implemented | Local run inventory and latest/previous comparison are available with JSON output mode. |
 | `plugins` | implemented | Returns plugin metadata with capability groups (`collector/test/scoring/report`). |
 | `config` | implemented | Prints resolved config plus per-value source attribution (`file` vs `default`) and override paths. |
-| Exit code contract (ready/degraded/risky/failed/unknown/error classes) | partial | Verdict codes 0-4 are wired in `check`/`score` and low-level tests; runtime/config failures are mapped to 5/6 (including policy parse/read errors), and permission-denied paths return 7 (including command error-chain classification). |
+| Exit code contract (ready/degraded/risky/failed/unknown/error classes) | partial | Verdict codes 0-4 are wired in `check`/`score` and low-level tests; insufficient-evidence selectors (for example missing `latest`/`previous` run) map to 4, runtime/config failures map to 5/6 (including policy parse/read errors), and permission-denied paths return 7 (including command error-chain classification). |
 | Reserved `server`/`agent` groups | missing by design | Keep out of MVP acceptance scope. |
 
 ### 16.6 Example Usage
@@ -982,6 +1035,12 @@ nodeproof check node --profile nvidia-inference
 
 # Run a longer commissioning check
 nodeproof check node --profile commissioning --duration 30m
+
+# Run a host-only baseline profile (non-NVIDIA path)
+nodeproof check node --profile cpu-baseline
+
+# Parse saved DCGM output offline
+nodeproof test nvidia dcgm --input ./testdata/dcgm-diag-sample.json
 
 # Generate a Markdown report
 nodeproof report generate --run latest --format markdown --out nodeproof-report.md

@@ -1,31 +1,106 @@
 # NodeProof
 
-NodeProof is a Rust-based node readiness checker scaffolded from `docs/nodeproof_technical_spec.md`.
+Readiness evidence for GPU, HPC, and AI compute nodes. Open-source, single-binary, read-only-first CLI.
 
-## MVP Scaffold Status
+NodeProof wraps trusted tools (`nvidia-smi`, `dcgmi`), scores node readiness against a policy,
+and produces hashed, optionally signed Markdown/JSON reports with CI-friendly exit codes.
 
-Implemented Milestone 1 foundations:
+## Status (December 2026) — honest snapshot
 
-- Rust workspace with `cli`, `core`, `nvidia`, and `report` crates.
-- CLI skeleton aligned with the spec command groups.
-- YAML config loader (`nodeproof.yaml`) with defaults.
-- Local data/report directory bootstrap.
-- JSON output mode for `scan node`.
-- Structured logging (`--log-level`, `--log-format`).
+Single-node CLI MVP is **~65–70% real**. What exists works; large parts of the original
+spec are stubs or not started. No hype — details below.
+
+| Area | State | Notes |
+|---|---|---|
+| `scan node --json` | ✅ Real | Host facts (hostname, OS, arch, CPU count) as JSON |
+| `check node --profile/--duration` | ✅ Mostly real | Policy-weighted scoring, 8 categories, hard-fail rules, persisted runs, exit codes 0–4/7 |
+| `test nvidia dcgm [--input]` | ✅ Real (wrapper) | Runs `dcgmi diag -r 1`, JSON-aware verdict parsing + text fallback; `--input` for offline/golden runs |
+| `test nvidia telemetry-window` | ✅ Real (wrapper) | Sampling via `nvidia-smi`, min/max/avg summary |
+| `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `--signing-key-env` local-key signature, `latest`/`previous` selectors |
+| `score latest`, `runs list/compare` | ✅ Real | JSON-file run store under `.nodeproof/data/runs/` |
+| `plugins`, `config` | ✅ Real | Capability listing, file-vs-default source attribution |
+| ECC / retired-page / XID evidence | ❌ Not parsed | Category exists in scoring (`Memory/ECC/error indicators`) but no `nvidia-smi -q -x` or dmesg parsing yet — placeholder scores |
+| Container GPU smoke test | ❌ Stub | Emits explicit `container-access-unchecked` finding; score is a fixed placeholder (80) |
+| `server` / `agent` commands | ❌ Stubs | Print "planned for a later milestone" and exit |
+| SQLite / PostgreSQL | ❌ Not started | Runs persist as flat JSON files; no `rusqlite`/`sqlx` dependency |
+| NCCL tests | ❌ Not started | `nccl.enabled: false` config key only; nothing executes |
+| Kubernetes / Slurm adapters | ❌ Not started | Spec-only (§13) |
+| Prometheus / DCGM Exporter ingest | ❌ Not started | Spec-only (§13.3) |
+| HTML / PDF reports | ❌ Not started | Markdown + JSON only |
+
+**Test coverage:** 12 unit tests pass (`cargo test`); one golden DCGM sample in `testdata/`.
+No hardware CI — GPU paths degrade gracefully on machines without NVIDIA tooling.
+
+## Why this exists (competition is real and mostly free)
+
+- **DCGM Exporter + Prometheus** — free metrics, but no verdicts, no scoring, no handoff reports. You still interpret graphs yourself.
+- **CoreWeave Mission Control** — free fleet health, but locked to CoreWeave capacity.
+- **`nvidia-smi` / `dcgmi` directly** — free and authoritative, but raw output, no policy, no history, no signatures.
+
+NodeProof's wedge: **vendor-neutral, local-first, no-Prometheus-required** verdicts —
+one binary, one command, one signed evidence pack you can hand to a customer or gate CI on.
+That positioning only holds if the CLI stays boring, offline-capable, and trustworthy.
+
+## Business direction: open core
+
+- **Free forever (Apache-2.0):** the single-node CLI — scan, check, score, Markdown/JSON reports.
+- **Paid later:** hosted fleet dashboard + report archive, signed/client-branded PDF evidence packs,
+  private site-specific plugins, commissioning workflow templates, support contracts.
+- Explicitly *not* building: DCIM replacement, scheduler, autonomous remediation, "AI datacenter OS".
+
+See [PIVOT_PLAN.md](./PIVOT_PLAN.md) for the 2–4 week harden + 2–3 month SaaS path.
 
 ## Quick Start
 
 ```bash
 cargo run -p nodeproof -- --version
 cargo run -p nodeproof -- scan node --json
+cargo run -p nodeproof -- check node --profile nvidia-inference
+cargo run -p nodeproof -- test nvidia dcgm --input ./testdata/dcgm-diag-sample.json  # no GPU needed
+cargo run -p nodeproof -- report generate --run latest --format markdown
 ```
+
+Exit codes: `0` ready · `1` degraded · `2` risky · `3` failed · `4` unknown/insufficient evidence ·
+`5` runtime error · `6` bad config · `7` permission denied.
+
+## Build / Test
+
+```bash
+cargo build          # debug binary at ./target/debug/nodeproof
+cargo test           # 12 unit tests (core, nvidia, cli)
+cargo run -p nodeproof -- --help
+```
+
+Requires Rust stable (edition 2024). No GPU, no network, no database needed to build or test —
+hardware-dependent paths degrade to warnings/unknown with a reason.
 
 ## Config
 
-- Default config file path: `./nodeproof.yaml`
-- If missing, built-in defaults are used.
+Default config file: `./nodeproof.yaml` (falls back to built-in defaults if absent).
+Override per-invocation with `--config <PATH>`. Global flags: `--log-level`, `--log-format`.
 
-See:
+See `nodeproof.yaml`, `examples/configs/nodeproof.yaml`,
+`examples/policies/policy-nvidia-inference.yaml`.
 
-- `nodeproof.yaml`
-- `examples/policies/policy-nvidia-inference.yaml`
+## Layout
+
+```text
+crates/cli/      CLI surface, scoring orchestration, reports, redaction, exit codes
+crates/core/     config, host scan, policy loader, JSON-file run store, verdict/score types
+crates/nvidia/   nvidia-smi inventory, dcgmi detect/diagnose/parse, telemetry window
+crates/report/   Markdown rendering (JSON reports are built in cli)
+docs/            technical spec + per-area notes (many still spec-only)
+examples/        sample configs, scoring policies
+testdata/        golden DCGM diagnostic sample for offline tests
+```
+
+## Docs
+
+- `docs/nodeproof_technical_spec.md` — full spec; read **§0 Status Addendum (Dec 2026)** first,
+  it marks what is real vs stub vs not started.
+- [PIVOT_PLAN.md](./PIVOT_PLAN.md) — hardening + SaaS roadmap with effort/infra estimates.
+- [AGENTS.md](./AGENTS.md) — how to build, test, and extend this repo.
+
+## License
+
+Apache-2.0. See `Cargo.toml` (`[workspace.package]`).
