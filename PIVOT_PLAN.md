@@ -32,6 +32,35 @@ Ship a tagged `v0.1.0` binary + checksums.
    signature offline with only the report and public key. Acceptance: a report produced on
    machine A verifies on machine B with no shared secret; a tampered report fails.
    Until this lands, docs must call the current tag a keyed hash, not a signature.
+
+   **Signing guardrails (7 Dec 2026 vulnerability research).** The 2025–26 failure
+   mode for hybrid signing is not cryptanalysis — it is verifiers that accept one
+   half, degenerate keys, or missing material. Item 0 ships with these rules, and
+   the shared AgentProof receipt format inherits them:
+   - **Hybrid = AND-composition.** The verifier requires both Ed25519 and ML-DSA-65
+     valid over identical bytes; the signed payload names the algorithm suite and
+     key fingerprint `SHA-256(ed25519_pk‖ml-dsa_pk)`. Stripping either half must
+     fail verification — CI strip tests run both directions. Hybrid keys are
+     dedicated: never reused in single-algorithm contexts; FIPS 204 context strings
+     separate applications (nodeproof receipts ≠ AgentProof bundles ≠ releases).
+   - **Strict verification, fail closed.** `verify_strict` semantics: reject
+     small-order/non-canonical public keys (Sigstore GHSA-2j42-fv92-333f — a
+     degenerate key verifies every message). Keys validated at registration;
+     negative tests cover degenerate keys and missing/empty signature material.
+     If ML-DSA verification is unavailable, the result is UNVERIFIABLE, never
+     Ed25519-only fallback.
+   - **Canonical receipts.** Receipt IDs are hashes of canonical receipt bytes,
+     never signature bytes (ML-DSA malleability, CVE-2026-24850, breaks
+     signature-keyed dedup). Canonical re-encoding checks on verify;
+     verify-after-sign on the signer; hedged signing; signing endpoints
+     rate-limited.
+   - **Version floors.** RustCrypto `ml-dsa` ≥0.1.0-rc.5 (or aws-lc-rs ML-DSA);
+     when TLS lands, rustls ≥0.23.46, aws-lc-rs ≥1.18.1, rustls-webpki ≥0.103.17.
+     `cargo audit` and Wycheproof vectors in CI. Floors are re-checked at bump
+     time, not assumed from the lockfile.
+   - **Transport verdicts come from negotiation.** Any future TLS surface reports
+     negotiated groups, not configured ones — silent classical downgrade under a
+     PQ label (RUSTSEC-2026-0349 key-share poisoning) is the failure this prevents.
 0b. **Scoring integrity: no evidence, no points (1–2 days).** Placeholder scores
    (container = 80 hardcoded, memory/driver fallbacks) currently feed the weighted
    verdict. A category without evidence must cap the verdict at insufficient-evidence
@@ -58,7 +87,10 @@ Ship a tagged `v0.1.0` binary + checksums.
    Then: static Linux binary (`x86_64-unknown-linux-musl`), GitHub release with SHA-256
    checksums + SBOM, **minisign-signed release artifacts** (a tool that sells signed
    evidence ships signed binaries), README install instructions (curl binary, not
-   `cargo run`). Man page or `--help` polish.
+   `cargo run`). Man page or `--help` polish. Release signing follows the item 0
+   guardrails: minisign is classical signing (PQ migration still owed, never
+   labeled PQ-ready), signing runs in a separate environment-gated job — never the
+   build job — with immutable releases and pinned-identity verification instructions.
 
 Exit criteria: clean `check` on (a) GPU workstation, (b) GPU-less CI runner (graceful Unknown),
 all golden tests green, downloadable v0.1.0. **Do not start Phase 2 until this ships.**
