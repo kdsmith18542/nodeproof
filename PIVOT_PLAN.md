@@ -9,11 +9,36 @@ Thesis: the OSS CLI is the wedge (trust + distribution). Money lives in fleet-sc
 evidence: dashboard, signed PDFs, private plugins, support. Do not build SaaS before the
 single-node story is airtight — nobody pays for a fleet view of untrusted per-node data.
 
+**Revision 2026-12-07 (review at HEAD aade92a):** three trust gaps verified in code and
+folded into Phase 1 — the report "signature" is a symmetric keyed hash with no recipient
+verification path; placeholder scores flow into verdicts; there is no CI. A demand
+validation gate is inserted between Phase 1 and Phase 2 so the SaaS is built for proven
+demand, not hoped-for demand. Platform integration (below) is made explicit. Status
+source of truth: the README status table; this file and spec §0 link to it rather than
+restating status.
+
 ## Phase 1 — Harden the wedge (2–4 weeks, solo dev, ~$0 infra)
 
 Goal: `nodeproof check node` tells the truth on any NVIDIA Linux box, GPU or not.
 Ship a tagged `v0.1.0` binary + checksums.
 
+0. **Real signatures + recipient verification (2–3 days).** `compute_report_signature`
+   is currently `SHA256(key ‖ payload)` — a symmetric keyed hash. Only the key holder can
+   verify it, and no verify command exists, so the "signed evidence pack you can hand to a
+   customer" wedge does not yet work: the customer cannot check anything. Replace with
+   Ed25519 signing (hybrid Ed25519 + ML-DSA-65 preferred, matching the AgentProof receipt
+   format so one signing/verification library serves both products), embed the public key
+   + algorithm ID in the report, and add `nodeproof report verify` that checks hash +
+   signature offline with only the report and public key. Acceptance: a report produced on
+   machine A verifies on machine B with no shared secret; a tampered report fails.
+   Until this lands, docs must call the current tag a keyed hash, not a signature.
+0b. **Scoring integrity: no evidence, no points (1–2 days).** Placeholder scores
+   (container = 80 hardcoded, memory/driver fallbacks) currently feed the weighted
+   verdict. A category without evidence must cap the verdict at insufficient-evidence
+   (exit 4) or be excluded with an explicit confidence reduction — never contribute a
+   passing grade. Land this rule before items 1–2 replace the placeholders, so every
+   future category inherits it. Acceptance: a run with an unchecked category cannot
+   produce a "ready" verdict, proven by test.
 1. **ECC / retired pages / XID evidence (3–5 days).**
    Parse `nvidia-smi -q -x` for ECC mode/error counts, retired pages, row-remap pending state;
    scrape `dmesg` for `NVRM: Xid` lines where readable (permission-denied → exit 7 path already
@@ -27,13 +52,38 @@ Ship a tagged `v0.1.0` binary + checksums.
    Golden samples for `nvidia-smi -q -x`, telemetry CSV, Xid dmesg lines. Fix stale
    `render_scan_markdown` text, reconcile `weights_for_profile` with spec §15.4, fix
    `HostFacts.kernel`/`memory_total_bytes` on Linux (AGENTS.md lists all three).
-4. **Release hygiene (2–3 days).**
-   `cargo fmt/clippy`, `cargo audit`, static Linux binary (`x86_64-unknown-linux-musl`),
-   GitHub release with SHA-256 checksums + SBOM, README install instructions (curl binary,
-   not `cargo run`). Man page or `--help` polish.
+4. **Release hygiene + CI (2–3 days).**
+   Add the missing CI workflow first (`.github/workflows`: fmt, clippy `-D warnings`,
+   `cargo test`, `cargo audit` on every push) — a trust tool with no CI is off-brand.
+   Then: static Linux binary (`x86_64-unknown-linux-musl`), GitHub release with SHA-256
+   checksums + SBOM, **minisign-signed release artifacts** (a tool that sells signed
+   evidence ships signed binaries), README install instructions (curl binary, not
+   `cargo run`). Man page or `--help` polish.
 
 Exit criteria: clean `check` on (a) GPU workstation, (b) GPU-less CI runner (graceful Unknown),
 all golden tests green, downloadable v0.1.0. **Do not start Phase 2 until this ships.**
+
+## Validation gate — between Phase 1 and Phase 2 (added 2026-12-07)
+
+Phase 2 as originally sequenced builds 2–3 months of SaaS before the first external
+user touches anything (the beta sat at step 2.3). That inverts the risk: the unproven
+assumption is not "can we build a dashboard" but "will GPU operators run the CLI and
+pay for evidence." Prove that first, cheaply:
+
+1. **External operators (2–4 weeks, overlapping Phase 1 tail).** v0.1.0 in the hands of
+   ≥5 external GPU operators (homelab → small rental shops). Success = they run `check`
+   on real hardware and send back reports or issues without being chased.
+2. **Concierge evidence packs.** Sell signed PDF packs manually — operator sends JSON
+   reports, we return branded signed PDFs — before any dashboard exists. This tests
+   willingness to pay for the exact artifact Phase 2 would automate.
+3. **Pricing hypotheses to test:** fleet dashboard $X/node/month (test $2–5), evidence
+   pack per fleet snapshot (test $49–199), support contract annual. Numbers are
+   hypotheses until a concierge sale lands.
+
+Gate: ≥5 external operators running the CLI **and** ≥1 paid concierge pack → Phase 2
+proceeds. Operators won't run the free CLI → the SaaS has no funnel; fix distribution
+or the CLI's value story before building a dashboard for nobody. CLI loved, packs
+unpaid → the paid tier is support/plugins, not PDFs; re-cut Phase 2 accordingly.
 
 ## Phase 2 — Fleet SaaS (2–3 months, solo dev + design help as needed, ~$20–100/mo infra)
 
@@ -49,6 +99,11 @@ Goal: teams upload per-node reports, see fleet readiness, export customer eviden
    `runs compare` across nodes. Server-rendered or tiny React app — no design system,
    Tailwind default. One-click signed PDF export per node / per fleet snapshot (paid-tier
    feature flag from day one, even if $0 initially).
+   **Honesty constraint:** the fleet view aggregates *per-node* readiness. A fleet of
+   individually-ready nodes can still fail multi-node workloads (NCCL/fabric) that
+   single-node checks cannot see. Label the aggregate "per-node readiness" in the UI and
+   in every exported pack until NCCL/fabric checks exist — a fleet "ready" claim the
+   evidence cannot support is how a trust product dies.
 3. **Hardening for other people's data (2–3 weeks).**
    Redaction profiles end-to-end, evidence retention policy (spec §23.3 defaults),
    report-archive auth/RBAC basics, backup story, abuse limits on ingest. Then private beta
@@ -66,6 +121,23 @@ spot GPU boxes by the hour plus the golden-file suite.
 - **Paid:** hosted fleet dashboard + report archive, signed/client-branded PDFs, private
   site-specific plugins, commissioning workflow templates, long-term history/compliance packs,
   support contracts.
+
+## Platform integration (added 2026-12-07)
+
+NodeProof is one layer of a verifiable-infrastructure platform; two integrations are
+cheap now and expensive to retrofit:
+
+- **GoEdgeInfer node onboarding.** GoEdgeInfer's plan accepts a NodeProof readiness
+  report at node registration and flags/refuses nodes that fail policy. NodeProof's
+  side: keep the JSON report schema stable and versioned as an integration contract,
+  and treat "attestation consumed by another system" as a first-class use case in
+  schema decisions (machine-verifiable fields over human-only prose).
+- **Shared receipt format with AgentProof.** A NodeProof evidence pack and an
+  AgentProof bundle are the same shape for different subjects (nodes vs agents):
+  hashed content, asymmetric hybrid signature, offline verification. Converge on one
+  signing/verification library and receipt envelope (Ed25519 + ML-DSA-65) so a
+  customer learns one verification story across the platform. Phase 1 item 0 is where
+  this convergence starts.
 
 ## What we are explicitly NOT doing
 

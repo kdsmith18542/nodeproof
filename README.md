@@ -16,7 +16,7 @@ spec are stubs or not started. No hype — details below.
 | `check node --profile/--duration` | ✅ Mostly real | Policy-weighted scoring, 8 categories, hard-fail rules, persisted runs, exit codes 0–4/7 |
 | `test nvidia dcgm [--input]` | ✅ Real (wrapper) | Runs `dcgmi diag -r 1`, JSON-aware verdict parsing + text fallback; `--input` for offline/golden runs |
 | `test nvidia telemetry-window` | ✅ Real (wrapper) | Sampling via `nvidia-smi`, min/max/avg summary |
-| `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `--signing-key-env` local-key signature, `latest`/`previous` selectors |
+| `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `--signing-key-env` keyed-hash tag (symmetric — recipient verification via Ed25519 is Phase 1 item 0 in PIVOT_PLAN.md), `latest`/`previous` selectors |
 | `score latest`, `runs list/compare` | ✅ Real | JSON-file run store under `.nodeproof/data/runs/` |
 | `plugins`, `config` | ✅ Real | Capability listing, file-vs-default source attribution |
 | ECC / retired-page / XID evidence | ❌ Not parsed | Category exists in scoring (`Memory/ECC/error indicators`) but no `nvidia-smi -q -x` or dmesg parsing yet — placeholder scores |
