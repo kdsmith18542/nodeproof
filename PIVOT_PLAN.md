@@ -44,14 +44,17 @@ Ship a tagged `v0.1.0` binary + checksums.
      dedicated: never reused in single-algorithm contexts; FIPS 204 context strings
      separate applications (nodeproof receipts ≠ AgentProof bundles ≠ releases).
    - **Strict verification, fail closed.** `verify_strict` semantics: reject
-     small-order/non-canonical public keys (Sigstore GHSA-2j42-fv92-333f — a
-     degenerate key verifies every message). Keys validated at registration;
+     small-order/non-canonical public keys (a small-order Ed25519 key lets
+     forged signatures verify; ed25519-dalek's `verify_strict` rejects them).
+     Keys validated at registration;
      negative tests cover degenerate keys and missing/empty signature material.
      If ML-DSA verification is unavailable, the result is UNVERIFIABLE, never
      Ed25519-only fallback.
    - **Canonical receipts.** Receipt IDs are hashes of canonical receipt bytes,
-     never signature bytes (ML-DSA malleability, CVE-2026-24850, breaks
-     signature-keyed dedup). Canonical re-encoding checks on verify;
+     never signature bytes (CVE-2026-24850: RustCrypto `ml-dsa` before
+     0.1.0-rc.4 accepted repeated hint indices, so one signature had several
+     valid encodings, which breaks signature-keyed dedup). Canonical
+     re-encoding checks on verify;
      verify-after-sign on the signer; hedged signing; signing endpoints
      rate-limited.
    - **Version floors.** RustCrypto `ml-dsa` ≥0.1.0-rc.5 (or aws-lc-rs ML-DSA);
