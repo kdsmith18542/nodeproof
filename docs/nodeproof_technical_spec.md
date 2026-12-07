@@ -24,7 +24,7 @@ summarises reality so the spec is not misread as shipped.
   offline parsing via `test nvidia dcgm --input` with golden sample
   (`testdata/dcgm-diag-sample.json`).
 - `nvidia-smi` inventory + telemetry-window sampling (min/max/avg).
-- Reports: Markdown + JSON, SHA-256 hash, optional local-key signature
+- Reports: Markdown + JSON, SHA-256 hash, optional local-key keyed-hash tag (symmetric; Ed25519 signing is PIVOT_PLAN.md Phase 1 item 0)
   (`--signing-key-env`), redaction (`hostnames,serials,usernames,ips`),
   `latest`/`previous` selectors.
 - Run persistence as **flat JSON files** (`.nodeproof/data/runs/`). There is no database.
@@ -934,7 +934,7 @@ Required behavior:
 - Accept run selectors such as explicit run id, `latest`, and `previous`.
 - Write to stdout when `--out` is omitted.
 - Support report-level redaction controls for sensitive fields (`--redact hostnames`, `--redact serials`, `--redact usernames`, `--redact ips`).
-- Optionally include a local-key signature by reading a signing key from the provided environment variable.
+- Optionally include a local-key keyed-hash tag (`SHA-256(key ‖ payload)`, symmetric — only the key holder can check it) by reading a key from the provided environment variable.
 
 #### `score`
 
@@ -1015,7 +1015,7 @@ Status legend:
 | `check node --profile/--duration` | partial | Policy-aware weighted scoring is implemented with persisted runs/evidence, permission-aware exits, profile defaults sourced from config, profile/policy alias handling (`training`/`nvidia-training`, `commissioning`/`nvidia-commissioning`), host-only non-NVIDIA profile coverage (`cpu-baseline`/`host-baseline`), policy-enforced hard-fail toggles, and evidence-freshness threshold handling. |
 | `test nvidia dcgm` | partial | Runs DCGM availability + diagnostic verdict when tooling exists, supports configured DCGM binary path/enabled flags, includes JSON-aware status normalization plus text fallback parsing, persists test evidence as a run artifact, and supports offline diagnostic parsing via `--input`; live diagnostics still depend on host DCGM installation. |
 | `test nvidia telemetry-window --duration` | implemented | Samples telemetry window and returns structured summary + exit code. |
-| `report generate --format markdown|json --run --out` | partial | Run-store integration, structured report sections (including raw command summary appendix), SHA-256 hash metadata, redaction controls, schema metadata fields (`profile_family`, `report_type`, `sections`), support for `--run previous`, and optional local-key signatures (`--signing-key-env`) are implemented; full multi-profile report schema evolution remains pending. |
+| `report generate --format markdown|json --run --out` | partial | Run-store integration, structured report sections (including raw command summary appendix), SHA-256 hash metadata, redaction controls, schema metadata fields (`profile_family`, `report_type`, `sections`), support for `--run previous`, and an optional local-key keyed-hash tag (`--signing-key-env`; symmetric, not a signature) are implemented; full multi-profile report schema evolution remains pending. |
 | Evidence metadata (hash/trust/parser/redaction flags) | implemented | Evidence items now carry trust level, parser version, SHA-256 summary hash, and redaction state in persisted run/report JSON. |
 | `score latest` | implemented | Reads latest persisted run, prints verdict/score summary plus category breakdown, and returns mapped exit code. |
 | `runs list` / `runs compare` | implemented | Local run inventory and latest/previous comparison are available with JSON output mode. |
@@ -1051,7 +1051,7 @@ nodeproof report generate --run latest --format json --out nodeproof-report.json
 # Regenerate report for the previous run snapshot
 nodeproof report generate --run previous --format markdown
 
-# Generate a signed JSON report (reads key from env var)
+# Generate a JSON report with a keyed-hash tag (reads key from env var)
 nodeproof report generate --run latest --format json --signing-key-env NODEPROOF_SIGNING_KEY
 
 # Generate a redacted report
