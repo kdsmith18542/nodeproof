@@ -55,9 +55,10 @@ is worth anything:
    volume over substance. → item **0b**.
 
 **Confirmed by running it (same day).** Built at c391c6f; `cargo test` passes (9 tests),
-`cargo fmt --check` is clean, and `cargo clippy --all-targets -- -D warnings` fails on
-5 lints (3 derivable `impl Default`, 1 field assignment after `Default::default()`, 1
-collapsible `if`), so item 4's CI must fix those first. With stand-in `nvidia-smi` and
+`cargo fmt --check` is clean, and `cargo clippy --all-targets -- -D warnings` failed on
+9 lints (3 derivable `impl Default`, 1 field assignment after `Default::default()`, 5
+collapsible `if`; clippy reported only 5 until the first crates were fixed). All 9 were
+fixed in #5 with no behaviour change, so clippy is now clean on main. With stand-in `nvidia-smi` and
 `dcgmi` scripts reporting one healthy H100, each gap above reproduced:
 - Two runs on the same box got different node IDs; hostname was `unknown-host`.
 - `check node --profile commissioning` with no `--duration` returned **Ready, 92, exit 0**
@@ -201,9 +202,8 @@ untrustworthy artifact. 0a and 0b are what the signature is *about*.
    `render_scan_markdown` text, reconcile `weights_for_profile` with spec §15.4, fix
    `HostFacts.kernel`/`memory_total_bytes` on Linux (AGENTS.md lists all three).
 4. **Release hygiene + CI (2–3 days).**
-   Add the missing CI workflow first (`.github/workflows`: fmt, clippy `-D warnings` —
-   fix the 5 current clippy errors in the same change —
-   `cargo test`, `cargo audit` on every push) — a trust tool with no CI is off-brand.
+   Add the missing CI workflow first (`.github/workflows`: fmt, clippy `-D warnings`
+   (clean on main since #5), `cargo test`, `cargo audit` on every push) — a trust tool with no CI is off-brand.
    Then: static Linux binary (`x86_64-unknown-linux-musl`), GitHub release with SHA-256
    checksums + SBOM, **minisign-signed release artifacts** (a tool that sells signed
    evidence ships signed binaries), README install instructions (curl binary, not
