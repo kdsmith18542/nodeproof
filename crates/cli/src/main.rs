@@ -1563,30 +1563,30 @@ fn redact_text(text: &str, plan: &RedactionPlan, hostname: &str) -> String {
 
     if plan.hostnames {
         out = out.replace(hostname, "[redacted-hostname]");
-        if let Ok(env_hostname) = std::env::var("COMPUTERNAME") {
-            if !env_hostname.is_empty() {
-                out = out.replace(&env_hostname, "[redacted-hostname]");
-            }
+        if let Ok(env_hostname) = std::env::var("COMPUTERNAME")
+            && !env_hostname.is_empty()
+        {
+            out = out.replace(&env_hostname, "[redacted-hostname]");
         }
-        if let Ok(env_hostname) = std::env::var("HOSTNAME") {
-            if !env_hostname.is_empty() {
-                out = out.replace(&env_hostname, "[redacted-hostname]");
-            }
+        if let Ok(env_hostname) = std::env::var("HOSTNAME")
+            && !env_hostname.is_empty()
+        {
+            out = out.replace(&env_hostname, "[redacted-hostname]");
         }
     }
 
     if plan.usernames {
-        if let Ok(username) = std::env::var("USERNAME") {
-            if !username.is_empty() {
-                out = out.replace(&username, "[redacted-user]");
-                out = out.replace(&format!("\\Users\\{username}"), "\\Users\\[redacted-user]");
-                out = out.replace(&format!("/Users/{username}"), "/Users/[redacted-user]");
-            }
+        if let Ok(username) = std::env::var("USERNAME")
+            && !username.is_empty()
+        {
+            out = out.replace(&username, "[redacted-user]");
+            out = out.replace(&format!("\\Users\\{username}"), "\\Users\\[redacted-user]");
+            out = out.replace(&format!("/Users/{username}"), "/Users/[redacted-user]");
         }
-        if let Ok(username) = std::env::var("USER") {
-            if !username.is_empty() {
-                out = out.replace(&username, "[redacted-user]");
-            }
+        if let Ok(username) = std::env::var("USER")
+            && !username.is_empty()
+        {
+            out = out.replace(&username, "[redacted-user]");
         }
     }
 

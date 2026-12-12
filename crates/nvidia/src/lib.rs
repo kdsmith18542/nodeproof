@@ -439,10 +439,10 @@ fn collect_status_values(value: &Value, statuses: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if key.eq_ignore_ascii_case("status") {
-                    if let Some(status) = child.as_str() {
-                        statuses.push(status.to_lowercase());
-                    }
+                if key.eq_ignore_ascii_case("status")
+                    && let Some(status) = child.as_str()
+                {
+                    statuses.push(status.to_lowercase());
                 }
                 collect_status_values(child, statuses);
             }

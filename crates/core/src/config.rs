@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 const DEFAULT_CONFIG_FILE: &str = "nodeproof.yaml";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub nodeproof: NodeProofConfig,
@@ -17,18 +17,6 @@ pub struct Config {
     pub scoring: ScoringSettings,
     #[serde(default)]
     pub reports: ReportsSettings,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            nodeproof: NodeProofConfig::default(),
-            security: SecuritySettings::default(),
-            plugins: PluginSettings::default(),
-            scoring: ScoringSettings::default(),
-            reports: ReportsSettings::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,21 +42,12 @@ impl Default for NodeProofConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecuritySettings {
     #[serde(default)]
     pub allow_network: bool,
     #[serde(default)]
     pub redact: RedactSettings,
-}
-
-impl Default for SecuritySettings {
-    fn default() -> Self {
-        Self {
-            allow_network: false,
-            redact: RedactSettings::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,18 +73,10 @@ impl Default for RedactSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginSettings {
     #[serde(default)]
     pub nvidia: NvidiaPluginSettings,
-}
-
-impl Default for PluginSettings {
-    fn default() -> Self {
-        Self {
-            nvidia: NvidiaPluginSettings::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
