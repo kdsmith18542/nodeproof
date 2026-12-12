@@ -17,7 +17,7 @@ demand, not hoped-for demand. Platform integration (below) is made explicit. Sta
 source of truth: the README status table; this file and spec §0 link to it rather than
 restating status.
 
-**Revision 2026-12-12 (code review at HEAD c391c6f, read by hand, not built).** Five more
+**Revision 2026-12-12 (code review at HEAD c391c6f).** Five more
 trust gaps, each checked in the code, change what Phase 1 must deliver before a signature
 is worth anything:
 
@@ -31,8 +31,8 @@ is worth anything:
    report wraps the run in an envelope whose top-level `verdict`, `profile`,
    `schema_version`, `generated_at` and `redaction` sit outside the hash; the Markdown
    report's text is not covered at all; and there is no canonical form a verifier can
-   rebuild. Reports are also generated later from editable run files in
-   `.nodeproof/data/runs/`, so the tag attests to whatever the file says, not to what was
+   rebuild. Reports are also generated later from editable run files in the local run
+   store (`~/.local/share/nodeproof/runs/` with built-in defaults), so the tag attests to whatever the file says, not to what was
    measured. → item **0** now starts with a signed-bytes spec.
 3. **The policy that produced the verdict is not pinned.** `load_policy` silently picks up
    `policy-<profile>.yaml` from the current directory; only its path is recorded, not its
@@ -53,6 +53,24 @@ is worth anything:
    DCGM's `raw_output` is dropped, so a recipient cannot re-check the tool's verdict.
    The evidence-completeness score counts items, including command strings, so it rewards
    volume over substance. → item **0b**.
+
+**Confirmed by running it (same day).** Built at c391c6f; `cargo test` passes (9 tests),
+`cargo fmt --check` is clean, and `cargo clippy --all-targets -- -D warnings` fails on
+5 lints (3 derivable `impl Default`, 1 field assignment after `Default::default()`, 1
+collapsible `if`), so item 4's CI must fix those first. With stand-in `nvidia-smi` and
+`dcgmi` scripts reporting one healthy H100, each gap above reproduced:
+- Two runs on the same box got different node IDs; hostname was `unknown-host`.
+- `check node --profile commissioning` with no `--duration` returned **Ready, 92, exit 0**
+  while DCGM reported 1 pass and 2 skipped tests; `dcgmi` was called with `-r 1` only.
+  With `dcgmi` exiting 1 but printing pass, still Ready, 92.
+- With DCGM reporting a failure, a `policy-commissioning.yaml` dropped in the current
+  folder turned Failed into **Ready**; the run recorded only the file name.
+- Editing a stored run (score 99, failed-DCGM finding deleted) and regenerating gave a
+  report with a fresh hash and keyed tag. Changing the JSON report's top-level `verdict`
+  left the hash unchanged, and the hash could not be recomputed from the report with
+  standard JSON tools.
+- With a 0-minute evidence age limit and a 3-second telemetry window, no
+  `evidence-stale` finding appeared.
 
 Smaller: the docs say 12 unit tests; the tree has 9 `#[test]` functions. `serde_yaml` 0.9
 is deprecated and flagged unmaintained by RustSec, so `cargo audit` in item 4 will
@@ -183,7 +201,8 @@ untrustworthy artifact. 0a and 0b are what the signature is *about*.
    `render_scan_markdown` text, reconcile `weights_for_profile` with spec §15.4, fix
    `HostFacts.kernel`/`memory_total_bytes` on Linux (AGENTS.md lists all three).
 4. **Release hygiene + CI (2–3 days).**
-   Add the missing CI workflow first (`.github/workflows`: fmt, clippy `-D warnings`,
+   Add the missing CI workflow first (`.github/workflows`: fmt, clippy `-D warnings` —
+   fix the 5 current clippy errors in the same change —
    `cargo test`, `cargo audit` on every push) — a trust tool with no CI is off-brand.
    Then: static Linux binary (`x86_64-unknown-linux-musl`), GitHub release with SHA-256
    checksums + SBOM, **minisign-signed release artifacts** (a tool that sells signed
