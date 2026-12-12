@@ -104,8 +104,10 @@ pub fn load_policy(config: &Config, profile: &str) -> Result<(Policy, Option<Pat
         return Ok((policy, Some(path.clone())));
     }
 
-    let mut fallback = Policy::default();
-    fallback.profile = profile.to_string();
+    let fallback = Policy {
+        profile: profile.to_string(),
+        ..Policy::default()
+    };
     Ok((fallback, None))
 }
 
