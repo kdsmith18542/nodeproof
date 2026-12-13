@@ -61,6 +61,9 @@ pub struct NvidiaInventory {
     /// The `--query-gpu` field list that produced `gpus`.
     #[serde(default)]
     pub query_fields: String,
+    /// Raw CSV output behind `gpus`.
+    #[serde(default)]
+    pub raw_output: String,
 }
 
 /// Fields queried for inventory and identity. All are long-standing
@@ -76,7 +79,7 @@ pub struct DcgmStatus {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DcgmDiagnosticVerdict {
     Pass,
@@ -92,6 +95,160 @@ pub struct DcgmDiagnosticResult {
     pub summary: String,
     pub raw_output: String,
     pub permission_denied: bool,
+    /// Run level passed to `dcgmi diag -r`.
+    #[serde(default)]
+    pub level: u8,
+    /// `dcgmi`'s exit status; `None` if it did not run or was killed.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// Per-test outcome, from the JSON output.
+    #[serde(default)]
+    pub tests: Vec<DcgmTestResult>,
+    /// False when the output was not JSON and the verdict is a text guess.
+    #[serde(default)]
+    pub parsed_json: bool,
+}
+
+/// One DCGM test and its worst status across all entities.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DcgmTestResult {
+    pub name: String,
+    /// `pass`, `warn`, `fail`, `skip` or `unknown`.
+    pub status: String,
+}
+
+/// What a DCGM run proves for a profile that needs `required_level`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DcgmAssessment {
+    /// Category score, or `None` when the run is not evidence of health.
+    pub score: Option<u32>,
+    pub verdict: DcgmDiagnosticVerdict,
+    /// Why the run does not count, when `score` is `None`.
+    pub problems: Vec<String>,
+    /// Tests that were skipped but are not required at this level.
+    pub skipped_optional: Vec<String>,
+}
+
+/// Tests each DCGM run level must include, as (label, normalized names that
+/// count). Level 2 adds `memory` and `pcie`; level 3 adds `diagnostic`,
+/// `memory_bandwidth`, `targeted_stress` and `targeted_power` (NVIDIA DCGM
+/// `dcgmi diag` reference). Older releases print display names such as
+/// "GPU Memory" or "Targeted Stress", so both spellings match. Level 1's
+/// deployment checks changed names across releases and are not listed.
+pub fn required_dcgm_tests(level: u8) -> Vec<(&'static str, &'static [&'static str])> {
+    let mut tests: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+    if level >= 2 {
+        tests.push(("memory", &["memory", "gpu memory"]));
+        tests.push(("pcie", &["pcie", "pcie + nvlink", "pcie nvlink"]));
+    }
+    if level >= 3 {
+        tests.push(("diagnostic", &["diagnostic", "diagnostics"]));
+        tests.push(("memory_bandwidth", &["memory bandwidth"]));
+        tests.push(("targeted_stress", &["targeted stress"]));
+        tests.push(("targeted_power", &["targeted power"]));
+    }
+    tests
+}
+
+fn normalize_test_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Decide what a DCGM run is worth for a profile. A pass only counts when
+/// the output was JSON, `dcgmi` exited 0, the run level was high enough and
+/// every required test ran and was not skipped. A failure always counts.
+pub fn assess_dcgm(result: &DcgmDiagnosticResult, required_level: u8) -> DcgmAssessment {
+    let mut problems = Vec::new();
+    let any_fail = result.tests.iter().any(|t| t.status == "fail")
+        || matches!(result.verdict, DcgmDiagnosticVerdict::Fail) && result.parsed_json;
+    if any_fail {
+        return DcgmAssessment {
+            score: Some(20),
+            verdict: DcgmDiagnosticVerdict::Fail,
+            problems,
+            skipped_optional: Vec::new(),
+        };
+    }
+
+    if !result.parsed_json {
+        problems.push(
+            "dcgmi output was not JSON, so the result is a text guess and does not count"
+                .to_string(),
+        );
+    }
+    match result.exit_code {
+        Some(0) => {}
+        Some(code) => problems.push(format!("dcgmi exited with status {code}")),
+        None => problems.push("dcgmi did not report an exit status".to_string()),
+    }
+    if result.level < required_level {
+        problems.push(format!(
+            "ran at level {} but this profile needs level {required_level} or higher",
+            result.level
+        ));
+    }
+
+    let required = required_dcgm_tests(required_level);
+    let mut required_names: Vec<&str> = Vec::new();
+    for (label, accepted) in &required {
+        required_names.extend_from_slice(accepted);
+        let matches: Vec<&DcgmTestResult> = result
+            .tests
+            .iter()
+            .filter(|t| accepted.contains(&normalize_test_name(&t.name).as_str()))
+            .collect();
+        if matches.is_empty() {
+            problems.push(format!("required test `{label}` did not run"));
+        } else if matches
+            .iter()
+            .any(|t| t.status != "pass" && t.status != "warn")
+        {
+            problems.push(format!(
+                "required test `{label}` was {}",
+                matches
+                    .iter()
+                    .map(|t| t.status.as_str())
+                    .find(|s| *s != "pass" && *s != "warn")
+                    .unwrap_or("not completed")
+            ));
+        }
+    }
+    if result.tests.is_empty() && result.parsed_json {
+        problems.push("dcgmi reported no tests".to_string());
+    }
+
+    let skipped_optional = result
+        .tests
+        .iter()
+        .filter(|t| t.status == "skip" || t.status == "unknown")
+        .filter(|t| !required_names.contains(&normalize_test_name(&t.name).as_str()))
+        .map(|t| t.name.clone())
+        .collect();
+
+    if !problems.is_empty() {
+        return DcgmAssessment {
+            score: None,
+            verdict: DcgmDiagnosticVerdict::Unknown,
+            problems,
+            skipped_optional,
+        };
+    }
+    let warned = result.tests.iter().any(|t| t.status == "warn");
+    DcgmAssessment {
+        score: Some(if warned { 75 } else { 100 }),
+        verdict: if warned {
+            DcgmDiagnosticVerdict::Warn
+        } else {
+            DcgmDiagnosticVerdict::Pass
+        },
+        problems,
+        skipped_optional,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +287,7 @@ pub fn detect_inventory_with_bin(nvidia_smi_bin: &str) -> NvidiaInventory {
                 cuda_version: None,
                 error: Some(err.message()),
                 query_fields: fields.to_string(),
+                raw_output: String::new(),
             };
         }
     };
@@ -142,6 +300,7 @@ pub fn detect_inventory_with_bin(nvidia_smi_bin: &str) -> NvidiaInventory {
         cuda_version,
         error: None,
         query_fields: fields.to_string(),
+        raw_output: stdout,
     }
 }
 
@@ -252,13 +411,15 @@ pub fn detect_dcgm_with_bin(dcgmi_bin: &str) -> DcgmStatus {
     }
 }
 
-pub fn run_dcgm_diagnostic() -> DcgmDiagnosticResult {
-    run_dcgm_diagnostic_with_bin("dcgmi")
+pub fn run_dcgm_diagnostic(level: u8) -> DcgmDiagnosticResult {
+    run_dcgm_diagnostic_with_bin("dcgmi", level)
 }
 
-pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str) -> DcgmDiagnosticResult {
+pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str, level: u8) -> DcgmDiagnosticResult {
+    let level = level.clamp(1, 4);
+    let level_arg = level.to_string();
     let output = Command::new(dcgmi_bin)
-        .args(["diag", "-r", "1", "-j"])
+        .args(["diag", "-r", level_arg.as_str(), "-j"])
         .output();
     let output = match output {
         Ok(output) => output,
@@ -270,6 +431,10 @@ pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str) -> DcgmDiagnosticResult {
                 summary: detail.clone(),
                 raw_output: String::new(),
                 permission_denied: contains_permission_denied(&detail),
+                level,
+                exit_code: None,
+                tests: Vec::new(),
+                parsed_json: false,
             };
         }
     };
@@ -284,15 +449,24 @@ pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str) -> DcgmDiagnosticResult {
     let permission_denied = contains_permission_denied(&combined);
 
     let (verdict, parsed_summary) = parse_dcgm_diagnostic_result(&combined);
+    let tests = parse_dcgm_tests(&combined);
+    let parsed_json = parse_embedded_json(&combined).is_some();
+    let exit_code = output.status.code();
     let summary = if output.status.success() {
         format!(
-            "{dcgmi_bin} diag -r 1 completed ({:?}) - {parsed_summary}",
+            "{dcgmi_bin} diag -r {level} completed ({:?}) - {parsed_summary}",
             verdict,
         )
     } else if permission_denied {
-        format!("{dcgmi_bin} diag -r 1 failed due to permission denied")
+        format!("{dcgmi_bin} diag -r {level} failed due to permission denied")
     } else {
-        format!("{dcgmi_bin} diag -r 1 failed ({parsed_summary})")
+        format!(
+            "{dcgmi_bin} diag -r {level} exited with status {} ({:?}) - {parsed_summary}",
+            exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            verdict
+        )
     };
 
     DcgmDiagnosticResult {
@@ -301,6 +475,10 @@ pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str) -> DcgmDiagnosticResult {
         summary,
         raw_output: combined,
         permission_denied,
+        level,
+        exit_code,
+        tests,
+        parsed_json,
     }
 }
 
@@ -477,6 +655,7 @@ fn parse_dcgm_diagnostic_result(raw_output: &str) -> (DcgmDiagnosticVerdict, Str
             let mut pass = 0usize;
             let mut warn = 0usize;
             let mut fail = 0usize;
+            let mut skip = 0usize;
             let mut unknown = 0usize;
 
             for status in &statuses {
@@ -486,6 +665,8 @@ fn parse_dcgm_diagnostic_result(raw_output: &str) -> (DcgmDiagnosticVerdict, Str
                     warn += 1;
                 } else if is_pass_status(status) {
                     pass += 1;
+                } else if is_skip_status(status) {
+                    skip += 1;
                 } else {
                     unknown += 1;
                 }
@@ -501,8 +682,9 @@ fn parse_dcgm_diagnostic_result(raw_output: &str) -> (DcgmDiagnosticVerdict, Str
                 DcgmDiagnosticVerdict::Unknown
             };
 
-            let summary =
-                format!("status_counts(pass={pass}, warn={warn}, fail={fail}, unknown={unknown})");
+            let summary = format!(
+                "status_counts(pass={pass}, warn={warn}, fail={fail}, skip={skip}, unknown={unknown})"
+            );
             return (verdict, summary);
         }
     }
@@ -555,9 +737,209 @@ fn is_pass_status(status: &str) -> bool {
     status.contains("pass") || status.contains("success")
 }
 
+fn is_skip_status(status: &str) -> bool {
+    status.contains("skip") || status.contains("not run") || status.contains("notrun")
+}
+
+fn classify_status(status: &str) -> &'static str {
+    let lower = status.to_lowercase();
+    if is_fail_status(&lower) {
+        "fail"
+    } else if is_warn_status(&lower) {
+        "warn"
+    } else if is_pass_status(&lower) {
+        "pass"
+    } else if is_skip_status(&lower) {
+        "skip"
+    } else {
+        "unknown"
+    }
+}
+
+/// Per-test results from `dcgmi diag -j` output: every object with a string
+/// `name` and a `results` array is a test. Its status is the worst of its
+/// per-entity results and `test_summary` (fail > warn > skip/unknown > pass),
+/// so one skipped GPU means the test did not cover the whole node.
+pub fn parse_dcgm_tests(raw_output: &str) -> Vec<DcgmTestResult> {
+    let Some(value) = parse_embedded_json(raw_output) else {
+        return Vec::new();
+    };
+    let mut tests = Vec::new();
+    collect_tests(&value, &mut tests);
+    tests
+}
+
+fn collect_tests(value: &Value, tests: &mut Vec<DcgmTestResult>) {
+    match value {
+        Value::Object(map) => {
+            if let (Some(Value::String(name)), Some(Value::Array(results))) =
+                (map.get("name"), map.get("results"))
+            {
+                let mut statuses: Vec<&'static str> = results
+                    .iter()
+                    .filter_map(|r| r.get("status").and_then(Value::as_str))
+                    .map(classify_status)
+                    .collect();
+                if let Some(summary) = map
+                    .get("test_summary")
+                    .and_then(|s| s.get("status"))
+                    .and_then(Value::as_str)
+                {
+                    statuses.push(classify_status(summary));
+                }
+                let rank = |s: &str| match s {
+                    "fail" => 4,
+                    "warn" => 3,
+                    "skip" => 2,
+                    "unknown" => 1,
+                    _ => 0,
+                };
+                let status = if statuses.is_empty() {
+                    "unknown"
+                } else {
+                    statuses.iter().copied().max_by_key(|s| rank(s)).unwrap()
+                };
+                tests.push(DcgmTestResult {
+                    name: name.clone(),
+                    status: status.to_string(),
+                });
+                return;
+            }
+            for child in map.values() {
+                collect_tests(child, tests);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_tests(item, tests);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DcgmDiagnosticVerdict, parse_dcgm_diagnostic_result, parse_inventory_csv};
+    use super::{
+        DcgmDiagnosticResult, DcgmDiagnosticVerdict, assess_dcgm, parse_dcgm_diagnostic_result,
+        parse_dcgm_tests, parse_inventory_csv,
+    };
+
+    fn diag(raw: &str, level: u8, exit_code: i32) -> DcgmDiagnosticResult {
+        let (verdict, summary) = parse_dcgm_diagnostic_result(raw);
+        DcgmDiagnosticResult {
+            executed: true,
+            verdict,
+            summary,
+            raw_output: raw.to_string(),
+            permission_denied: false,
+            level,
+            exit_code: Some(exit_code),
+            tests: parse_dcgm_tests(raw),
+            parsed_json: super::parse_embedded_json(raw).is_some(),
+        }
+    }
+
+    fn suite(statuses: &[(&str, &str)]) -> String {
+        let tests: Vec<String> = statuses
+            .iter()
+            .map(|(name, status)| {
+                format!(
+                    r#"{{"name":"{name}","results":[{{"entity_id":0,"status":"{status}"}}],"test_summary":{{"status":"{status}"}}}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"category":"All","tests":[{}]}}"#, tests.join(","))
+    }
+
+    const LEVEL3_PASS: &[(&str, &str)] = &[
+        ("software", "Pass"),
+        ("memory", "Pass"),
+        ("pcie", "Pass"),
+        ("diagnostic", "Pass"),
+        ("memory_bandwidth", "Pass"),
+        ("targeted_stress", "Pass"),
+        ("targeted_power", "Pass"),
+    ];
+
+    #[test]
+    fn full_level3_pass_counts() {
+        let a = assess_dcgm(&diag(&suite(LEVEL3_PASS), 3, 0), 3);
+        assert_eq!(a.score, Some(100), "{:?}", a.problems);
+        assert_eq!(a.verdict, DcgmDiagnosticVerdict::Pass);
+    }
+
+    #[test]
+    fn older_display_names_match_required_tests() {
+        let raw = suite(&[
+            ("GPU Memory", "Pass"),
+            ("PCIe", "Pass"),
+            ("Diagnostic", "Pass"),
+            ("Memory Bandwidth", "Pass"),
+            ("Targeted Stress", "Pass"),
+            ("Targeted Power", "Pass"),
+        ]);
+        assert_eq!(assess_dcgm(&diag(&raw, 3, 0), 3).score, Some(100));
+    }
+
+    #[test]
+    fn level1_pass_does_not_count_for_a_level3_profile() {
+        let a = assess_dcgm(&diag(&suite(&[("software", "Pass")]), 1, 0), 3);
+        assert_eq!(a.score, None);
+        assert!(a.problems.iter().any(|p| p.contains("needs level 3")));
+        assert!(a.problems.iter().any(|p| p.contains("`diagnostic`")));
+    }
+
+    #[test]
+    fn skipped_required_test_does_not_count() {
+        let mut tests = LEVEL3_PASS.to_vec();
+        tests[3] = ("diagnostic", "Skip");
+        let a = assess_dcgm(&diag(&suite(&tests), 3, 0), 3);
+        assert_eq!(a.score, None);
+        assert!(a.problems.iter().any(|p| p.contains("was skip")));
+    }
+
+    #[test]
+    fn one_skipped_gpu_makes_the_test_skipped() {
+        let raw = r#"{"tests":[{"name":"pcie","results":[{"entity_id":0,"status":"Pass"},{"entity_id":1,"status":"Skip"}],"test_summary":{"status":"Pass"}}]}"#;
+        assert_eq!(parse_dcgm_tests(raw)[0].status, "skip");
+    }
+
+    #[test]
+    fn skipped_optional_test_is_noted_but_counts() {
+        let mut tests = LEVEL3_PASS.to_vec();
+        tests.push(("nvbandwidth", "Skip"));
+        let a = assess_dcgm(&diag(&suite(&tests), 3, 0), 3);
+        assert_eq!(a.score, Some(100));
+        assert_eq!(a.skipped_optional, vec!["nvbandwidth".to_string()]);
+    }
+
+    #[test]
+    fn nonzero_exit_with_pass_output_does_not_count() {
+        let a = assess_dcgm(&diag(&suite(LEVEL3_PASS), 3, 1), 3);
+        assert_eq!(a.score, None);
+        assert!(
+            a.problems
+                .iter()
+                .any(|p| p.contains("exited with status 1"))
+        );
+    }
+
+    #[test]
+    fn failure_counts_even_with_nonzero_exit() {
+        let mut tests = LEVEL3_PASS.to_vec();
+        tests[1] = ("memory", "Fail");
+        let a = assess_dcgm(&diag(&suite(&tests), 3, 226), 3);
+        assert_eq!(a.score, Some(20));
+        assert_eq!(a.verdict, DcgmDiagnosticVerdict::Fail);
+    }
+
+    #[test]
+    fn text_output_never_counts_as_a_pass() {
+        let a = assess_dcgm(&diag("Diagnostic ... \npass", 3, 0), 1);
+        assert_eq!(a.score, None);
+        assert!(a.problems.iter().any(|p| p.contains("not JSON")));
+    }
 
     #[test]
     fn parses_extended_inventory_with_identity_fields() {

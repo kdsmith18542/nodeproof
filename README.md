@@ -13,14 +13,14 @@ spec are stubs or not started. No hype — details below.
 | Area | State | Notes |
 |---|---|---|
 | `scan node --json` | ✅ Real | Host facts (hostname, OS, arch, CPU count) as JSON |
-| `check node --profile/--duration` | ✅ Mostly real | Policy-weighted scoring, 8 categories, hard-fail rules, persisted runs, exit codes 0–4/7 |
-| `test nvidia dcgm [--input]` | ✅ Real (wrapper) | Runs `dcgmi diag -r 1`, JSON-aware verdict parsing + text fallback; `--input` for offline/golden runs |
+| `check node --profile/--duration` | ✅ Mostly real | Policy-weighted scoring over the categories that were actually measured, required evidence per profile, hard-fail rules, persisted runs, exit codes 0–4/7 |
+| `test nvidia dcgm [--level N]` | ✅ Real (wrapper) | Runs `dcgmi diag -r N -j` (default 2); a pass counts only with JSON output, exit status 0 and every test the level requires. Offline `--input` replay is not implemented yet |
 | `test nvidia telemetry-window` | ✅ Real (wrapper) | Sampling via `nvidia-smi`, min/max/avg summary |
 | `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `--signing-key-env` keyed-hash tag (symmetric — recipient verification via Ed25519 is Phase 1 item 0 in PIVOT_PLAN.md), `latest`/`previous` selectors |
 | `score latest`, `runs list/compare` | ✅ Real | JSON-file run store under `.nodeproof/data/runs/` |
 | `plugins`, `config` | ✅ Real | Capability listing, file-vs-default source attribution |
-| ECC / retired-page / XID evidence | ❌ Not parsed | Category exists in scoring (`Memory/ECC/error indicators`) but no `nvidia-smi -q -x` or dmesg parsing yet — placeholder scores |
-| Container GPU smoke test | ❌ Stub | Emits explicit `container-access-unchecked` finding; score is a fixed placeholder (80) |
+| ECC / retired-page / XID evidence | ❌ Not parsed | Category exists (`Memory/ECC/error indicators`) but no `nvidia-smi -q -x` or dmesg parsing yet; reported as not checked and left out of the score |
+| Container GPU smoke test | ❌ Stub | Emits explicit `container-access-unchecked` finding; reported as not checked and left out of the score |
 | `server` / `agent` commands | ❌ Stubs | Print "planned for a later milestone" and exit |
 | SQLite / PostgreSQL | ❌ Not started | Runs persist as flat JSON files; no `rusqlite`/`sqlx` dependency |
 | NCCL tests | ❌ Not started | `nccl.enabled: false` config key only; nothing executes |
@@ -28,7 +28,7 @@ spec are stubs or not started. No hype — details below.
 | Prometheus / DCGM Exporter ingest | ❌ Not started | Spec-only (§13.3) |
 | HTML / PDF reports | ❌ Not started | Markdown + JSON only |
 
-**Test coverage:** 12 unit tests pass (`cargo test`); one golden DCGM sample in `testdata/`.
+**Test coverage:** 54 tests pass (`cargo test`), including end-to-end `check node` runs with stand-in `nvidia-smi` and `dcgmi`; one golden DCGM sample in `testdata/`.
 No hardware CI — GPU paths degrade gracefully on machines without NVIDIA tooling.
 
 ## Why this exists (competition is real and mostly free)
@@ -56,7 +56,7 @@ See [PIVOT_PLAN.md](./PIVOT_PLAN.md) for the 2–4 week harden + 2–3 month Saa
 cargo run -p nodeproof -- --version
 cargo run -p nodeproof -- scan node --json
 cargo run -p nodeproof -- check node --profile nvidia-inference
-cargo run -p nodeproof -- test nvidia dcgm --input ./testdata/dcgm-diag-sample.json  # no GPU needed
+cargo run -p nodeproof -- test nvidia dcgm --level 2
 cargo run -p nodeproof -- report generate --run latest --format markdown
 ```
 
@@ -92,6 +92,22 @@ Each run also records a stable node ID (hashed `/etc/machine-id`; the hostname i
 label), each GPU's UUID, serial, PCI bus ID and VBIOS version, a hardware fingerprint,
 the NodeProof and vendor tool versions and binary hashes, and an optional buyer nonce
 (`check node --nonce <HEX>`, 8 to 64 bytes).
+
+No evidence, no points: a category with nothing measured is shown as "not checked" and
+left out of the score, and each profile names the evidence it needs before it can return
+Ready, Degraded or Risky. Without it the verdict is Unknown (exit 4).
+
+| Profile | DCGM level needed | Telemetry window (`--duration`) |
+|---|---|---|
+| `commissioning`, `training` | 3 (about 15–35 minutes) | required |
+| `inference` and others | 2 | optional |
+
+A DCGM result counts only when `dcgmi` printed JSON, exited 0, ran at the profile's level
+or higher, and every test that level requires ran and was not skipped. A failed test
+always counts. `--dcgm-level <1-4>` overrides the level that is run, but a run below the
+profile's level does not count. Raw `nvidia-smi` and `dcgmi` output is kept in the run
+file with its own SHA-256 (redacted copies are marked and re-hashed), and each evidence
+item carries the time it was captured.
 
 ## Layout
 

@@ -182,6 +182,13 @@ untrustworthy artifact. 0a and 0b are what the signature is *about*.
    Acceptance: a run with an unchecked or skipped required category cannot produce a
    "ready" verdict, proven by tests per profile; the commissioning profile with no
    `--duration` returns Unknown (exit 4).
+   *Status 2026-12-13: implemented on branch `fix/scoring-integrity-0b` (stacked on 0a),
+   with unit tests for the verdict rules and end-to-end tests per profile: commissioning
+   without `--duration` is Unknown; a `dcgmi` error exit, a skipped required test or a
+   run below the profile's level is never Ready; no DCGM is Unknown. Left for later:
+   memory/ECC and container stay "not checked" until items 1 and 2; `nvidia-smi -q -x`
+   is not captured yet (item 1 adds it); level 3 takes about 15–35 minutes, so
+   commissioning runs are slower than before.*
 1. **ECC / retired pages / XID evidence (3–5 days).**
    Parse `nvidia-smi -q -x` for ECC mode/error counts, retired pages, row-remap pending state;
    scrape `dmesg` for `NVRM: Xid` lines where readable (permission-denied → exit 7 path already

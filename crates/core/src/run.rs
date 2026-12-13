@@ -123,6 +123,42 @@ pub struct NodeCheckRun {
     /// tell a fresh run from a replayed old one once reports are signed.
     #[serde(default)]
     pub nonce: Option<String>,
+    /// Raw tool output kept so a recipient can re-check the verdict.
+    #[serde(default)]
+    pub raw_evidence: Vec<RawEvidence>,
+}
+
+/// Raw output of a tool, with its own SHA-256. Evidence items that summarize
+/// it carry `raw_sha256=<hash>` in their summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RawEvidence {
+    pub source: String,
+    pub captured_at: String,
+    pub sha256: String,
+    pub content: String,
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+impl RawEvidence {
+    pub fn new(source: impl Into<String>, content: impl Into<String>) -> Self {
+        let content = content.into();
+        let mut item = Self {
+            source: source.into(),
+            captured_at: now_timestamp(),
+            sha256: String::new(),
+            content,
+            redacted: false,
+        };
+        item.refresh_hash();
+        item
+    }
+
+    pub fn refresh_hash(&mut self) {
+        let mut hasher = Sha256::new();
+        hasher.update(self.content.as_bytes());
+        self.sha256 = format!("{:x}", hasher.finalize());
+    }
 }
 
 /// The NodeProof build and vendor tools behind a run's evidence.
@@ -203,9 +239,17 @@ pub fn normalize_nonce(raw: &str) -> Result<String> {
 pub struct ScoreBreakdownItem {
     pub category: String,
     pub weight_percent: u32,
+    /// 0 when `evidenced` is false; such a category adds no points.
     pub category_score: u32,
     pub weighted_points: f64,
     pub detail: String,
+    /// False when nothing was measured for this category. It is left out of
+    /// the score instead of getting a placeholder grade.
+    #[serde(default = "default_true")]
+    pub evidenced: bool,
+    /// True when the profile cannot return a score-based verdict without it.
+    #[serde(default)]
+    pub required: bool,
 }
 
 pub fn new_run(node: HostFacts, profile: String) -> NodeCheckRun {
@@ -226,6 +270,7 @@ pub fn new_run(node: HostFacts, profile: String) -> NodeCheckRun {
         policy: None,
         provenance: None,
         nonce: None,
+        raw_evidence: Vec::new(),
     }
 }
 
@@ -299,7 +344,12 @@ fn runs_dir(config: &Config) -> PathBuf {
     config.nodeproof.data_dir.join("runs")
 }
 
-fn now_timestamp() -> String {
+fn default_true() -> bool {
+    true
+}
+
+/// Current time as RFC 3339 (seconds), the format used for all timestamps.
+pub fn now_timestamp() -> String {
     format_rfc3339_seconds(std::time::SystemTime::now()).to_string()
 }
 
