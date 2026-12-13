@@ -162,6 +162,29 @@ untrustworthy artifact. 0a and 0b are what the signature is *about*.
    - **Transport verdicts come from negotiation.** Any future TLS surface reports
      negotiated groups, not configured ones — silent classical downgrade under a
      PQ label (RUSTSEC-2026-0349 key-share poisoning) is the failure this prevents.
+
+   *Status 2026-12-13: implemented on branch `feat/hybrid-signing-0`. New crate
+   `crates/sign` (suite `nodeproof/ed25519+ml-dsa-65/v1`, FIPS 204 context
+   `nodeproof/run-report/v1`) on RustCrypto `ml-dsa` 0.1.3 and `ed25519-dalek` 3.0.0;
+   signed bytes are RFC 8785 JCS (`serde_json_canonicalizer`) of the whole `signed`
+   object (suite, context, key fingerprint, signed_at, payload type, the full run). The
+   run is signed at the end of `check node --sign-key` and stored as
+   `<data_dir>/signed/<run_id>.json`; `report generate` renders from that signed run, not
+   the editable copy. `nodeproof keys generate` and `nodeproof report verify` (exit 0
+   VALID / 3 INVALID / 4 UNVERIFIABLE, optional `--expect-nonce`) added. Every guardrail
+   above has a test: strip tests both ways, swapped halves, wrong and swapped keys,
+   small-order Ed25519 key, unknown suite and context, non-canonical encodings,
+   receipt ID = hash of canonical bytes, hedged signing, verify-after-sign, suite
+   not-before date, and all 210 Wycheproof ML-DSA-65 verify vectors. The old tag is now
+   `keyed_hash_tag` and called a keyed hash everywhere. `cargo audit`: clean after
+   updating serde_json (stack overflow on untrusted input), anyhow and pin-project-lite;
+   humantime and unsafe-libyaml (via serde_yaml) are flagged unmaintained, no fix yet.
+   Left for later: differential verification against aws-lc-rs in CI; a detached
+   `.sig` beside Markdown/PDF (today the report names the signed run to verify);
+   signed redacted views (a redacted report is not covered by the signature and says
+   so); key rotation and revocation lists; `cargo audit` and the strip tests in CI
+   (the repo has no CI yet); ML-DSA signing intermediates are not zeroized upstream
+   (RustCrypto issue #1471), so keep the key on a host you control.*
 0b. **Scoring integrity: no evidence, no points (2–3 days).** Placeholder scores
    (container = 80 hardcoded, thermal 60 / power 70 without telemetry, DCGM 55 when
    absent, "memory total > 0" scored as 100 for ECC) currently feed the weighted

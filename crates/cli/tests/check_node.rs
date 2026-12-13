@@ -1,5 +1,5 @@
 //! End-to-end checks for `nodeproof check node` with stand-in `nvidia-smi` and
-//! `dcgmi` scripts (PIVOT_PLAN.md items 0a and 0b acceptance tests). Unix
+//! `dcgmi` scripts (PIVOT_PLAN.md items 0a, 0b and 0 acceptance tests). Unix
 //! only, since the stand-ins are shell scripts.
 #![cfg(unix)]
 
@@ -86,6 +86,12 @@ impl Sandbox {
     }
 
     fn check(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut full = vec!["check", "node"];
+        full.extend_from_slice(args);
+        self.nodeproof(&full, envs)
+    }
+
+    fn nodeproof(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let path = format!(
             "{}:{}",
             self.root.join("bin").display(),
@@ -96,7 +102,7 @@ impl Sandbox {
             .env("PATH", path)
             .arg("--config")
             .arg(self.root.join("nodeproof.yaml"))
-            .args(["--log-level", "error", "check", "node"])
+            .args(["--log-level", "error"])
             .args(args);
         for (key, value) in envs {
             cmd.env(key, value);
@@ -370,4 +376,209 @@ fn missing_dcgm_gives_unknown_not_a_partial_score() {
     assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
     let run = saved_run(&output);
     assert_eq!(run["verdict"], "unknown");
+}
+
+fn line_value(output: &Output, key: &str) -> String {
+    let text = stdout(output);
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+        .unwrap_or_else(|| {
+            panic!(
+                "no `{key}` line in:\n{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .to_string()
+}
+
+/// Signs a run on "machine A", then verifies it in a separate sandbox
+/// ("machine B") that holds only the signed run and the public key file.
+#[test]
+fn signed_run_verifies_elsewhere_and_tampering_fails() {
+    let a = Sandbox::new("sign-a");
+    let keys = a.root.join("keys");
+    let gen_out = a.nodeproof(&["keys", "generate", "--out", keys.to_str().unwrap()], &[]);
+    assert!(
+        gen_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let secret = keys.join("nodeproof-signing.key");
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // A second generate must not replace the key.
+    let again = a.nodeproof(&["keys", "generate", "--out", keys.to_str().unwrap()], &[]);
+    assert!(!again.status.success());
+
+    let nonce = "00112233445566778899aabbccddeeff";
+    let output = a.check(
+        &[
+            "--profile",
+            "nvidia-inference",
+            "--nonce",
+            nonce,
+            "--sign-key",
+            secret.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let signed_path = PathBuf::from(line_value(&output, "signed_run"));
+    let receipt = line_value(&output, "receipt_id");
+
+    // Machine B: copy only the envelope and the public key.
+    let b = Sandbox::new("sign-b");
+    let env_b = b.work().join("run.signed.json");
+    let pub_b = b.work().join("signer.pub.json");
+    std::fs::copy(&signed_path, &env_b).unwrap();
+    std::fs::copy(keys.join("nodeproof-signing.pub.json"), &pub_b).unwrap();
+    let verify = |envelope: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "report",
+            "verify",
+            "--envelope",
+            envelope.to_str().unwrap(),
+            "--public-key",
+            pub_b.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        b.nodeproof(&args, &[])
+    };
+
+    let ok = verify(&env_b, &["--expect-nonce", nonce]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    assert_eq!(line_value(&ok, "status"), "VALID");
+    assert_eq!(line_value(&ok, "receipt_id"), receipt);
+    assert_eq!(line_value(&ok, "verdict"), "Ready");
+
+    // A buyer expecting a different nonce sees a replay, not a pass.
+    let replay = verify(
+        &env_b,
+        &["--expect-nonce", "ffeeddccbbaa99887766554433221100"],
+    );
+    assert_eq!(replay.status.code(), Some(3), "{}", stdout(&replay));
+
+    // Change the verdict inside the signed run.
+    let original = std::fs::read_to_string(&env_b).unwrap();
+    let mut doc: Value = serde_json::from_str(&original).unwrap();
+    doc["signed"]["payload"]["score"] = serde_json::json!(42);
+    let tampered = b.work().join("tampered.json");
+    std::fs::write(&tampered, doc.to_string()).unwrap();
+    let bad = verify(&tampered, &["--json"]);
+    assert_eq!(bad.status.code(), Some(3), "{}", stdout(&bad));
+    let report: Value = serde_json::from_str(&stdout(&bad)).unwrap();
+    assert_eq!(report["status"], "INVALID");
+    assert!(
+        report["run"].is_null(),
+        "an invalid run's contents are not shown"
+    );
+
+    // Strip the post-quantum half.
+    let mut doc: Value = serde_json::from_str(&original).unwrap();
+    doc["signatures"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ml_dsa_65");
+    let stripped = b.work().join("stripped.json");
+    std::fs::write(&stripped, doc.to_string()).unwrap();
+    let strip = verify(&stripped, &[]);
+    assert_eq!(strip.status.code(), Some(4), "{}", stdout(&strip));
+    assert_eq!(line_value(&strip, "status"), "UNVERIFIABLE");
+
+    // A run signed by someone else's key fails against this signer's key.
+    let other_keys = b.root.join("keys");
+    b.nodeproof(
+        &["keys", "generate", "--out", other_keys.to_str().unwrap()],
+        &[],
+    );
+    let forged = b.check(
+        &[
+            "--profile",
+            "nvidia-inference",
+            "--sign-key",
+            other_keys.join("nodeproof-signing.key").to_str().unwrap(),
+        ],
+        &[],
+    );
+    let forged_path = PathBuf::from(line_value(&forged, "signed_run"));
+    let wrong = verify(&forged_path, &[]);
+    assert_eq!(wrong.status.code(), Some(3), "{}", stdout(&wrong));
+}
+
+#[test]
+fn report_renders_the_signed_run_not_the_editable_copy() {
+    let sandbox = Sandbox::new("sign-report");
+    let keys = sandbox.root.join("keys");
+    sandbox.nodeproof(&["keys", "generate", "--out", keys.to_str().unwrap()], &[]);
+    let output = sandbox.check(
+        &[
+            "--profile",
+            "nvidia-inference",
+            "--sign-key",
+            keys.join("nodeproof-signing.key").to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run_path = line_value(&output, "saved_run");
+    let receipt = line_value(&output, "receipt_id");
+
+    // Edit the unsigned copy in the run store.
+    let mut run: Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_path).unwrap()).unwrap();
+    run["score"] = serde_json::json!(1);
+    std::fs::write(&run_path, run.to_string()).unwrap();
+
+    let report = sandbox.nodeproof(&["report", "generate", "--format", "json"], &[]);
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let doc: Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert_ne!(doc["run"]["score"], 1, "rendered from the signed run");
+    assert_eq!(doc["signature"]["receipt_id"], receipt.as_str());
+    assert_eq!(doc["signature"]["covers_this_report"], true);
+    assert!(doc.get("report_signature").is_none());
+
+    let md = sandbox.nodeproof(&["report", "generate"], &[]);
+    let text = stdout(&md);
+    assert!(
+        text.contains("Ed25519 + ML-DSA-65, both required"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("receipt_id: {receipt}")));
+}
+
+#[test]
+fn keyed_hash_is_not_called_a_signature() {
+    let sandbox = Sandbox::new("keyed-hash");
+    let output = sandbox.check(&["--profile", "nvidia-inference"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let report = sandbox.nodeproof(
+        &[
+            "report",
+            "generate",
+            "--format",
+            "json",
+            "--signing-key-env",
+            "NP_TEST_SECRET",
+        ],
+        &[("NP_TEST_SECRET", "s3cret")],
+    );
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let doc: Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert_eq!(doc["keyed_hash_tag"].as_str().unwrap().len(), 64);
+    assert!(doc["signature"].is_null());
+
+    let md = sandbox.nodeproof(&["report", "generate"], &[]);
+    let text = stdout(&md);
+    assert!(text.contains("signature: none"), "{text}");
 }

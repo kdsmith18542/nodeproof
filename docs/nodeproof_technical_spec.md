@@ -24,7 +24,9 @@ summarises reality so the spec is not misread as shipped.
   offline parsing via `test nvidia dcgm --input` with golden sample
   (`testdata/dcgm-diag-sample.json`).
 - `nvidia-smi` inventory + telemetry-window sampling (min/max/avg).
-- Reports: Markdown + JSON, SHA-256 hash, optional local-key keyed-hash tag (symmetric; Ed25519 signing is PIVOT_PLAN.md Phase 1 item 0)
+- Signing: hybrid Ed25519 + ML-DSA-65 signed runs (`keys generate`, `check node --sign-key`,
+  `report verify`; both signatures required; see README "Signing and verification").
+- Reports: Markdown + JSON, SHA-256 hash, optional shared-secret keyed-hash tag (not a signature)
   (`--signing-key-env`), redaction (`hostnames,serials,usernames,ips`),
   `latest`/`previous` selectors.
 - Run persistence as **flat JSON files** (`.nodeproof/data/runs/`). There is no database.

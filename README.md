@@ -3,7 +3,8 @@
 Readiness evidence for GPU, HPC, and AI compute nodes. Open-source, single-binary, read-only-first CLI.
 
 NodeProof wraps trusted tools (`nvidia-smi`, `dcgmi`), scores node readiness against a policy,
-and produces hashed, optionally signed Markdown/JSON reports with CI-friendly exit codes.
+and produces hashed Markdown/JSON reports with CI-friendly exit codes. Runs can be signed
+with hybrid Ed25519 + ML-DSA-65 and checked offline by anyone holding the public key.
 
 ## Status (December 2026) — honest snapshot
 
@@ -16,7 +17,8 @@ spec are stubs or not started. No hype — details below.
 | `check node --profile/--duration` | ✅ Mostly real | Policy-weighted scoring over the categories that were actually measured, required evidence per profile, hard-fail rules, persisted runs, exit codes 0–4/7 |
 | `test nvidia dcgm [--level N]` | ✅ Real (wrapper) | Runs `dcgmi diag -r N -j` (default 2); a pass counts only with JSON output, exit status 0 and every test the level requires. Offline `--input` replay is not implemented yet |
 | `test nvidia telemetry-window` | ✅ Real (wrapper) | Sampling via `nvidia-smi`, min/max/avg summary |
-| `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `--signing-key-env` keyed-hash tag (symmetric — recipient verification via Ed25519 is Phase 1 item 0 in PIVOT_PLAN.md), `latest`/`previous` selectors |
+| `report generate` (md/json) | ✅ Real | SHA-256 hash, `--redact`, `latest`/`previous` selectors; renders from the signed run when there is one. `--signing-key-env` adds a shared-secret keyed hash, which is not a signature |
+| `keys generate`, `check node --sign-key`, `report verify` | ✅ Real | Hybrid Ed25519 + ML-DSA-65 signatures, both required; offline verification with the public key only (see Signing below) |
 | `score latest`, `runs list/compare` | ✅ Real | JSON-file run store under `.nodeproof/data/runs/` |
 | `plugins`, `config` | ✅ Real | Capability listing, file-vs-default source attribution |
 | ECC / retired-page / XID evidence | ❌ Not parsed | Category exists (`Memory/ECC/error indicators`) but no `nvidia-smi -q -x` or dmesg parsing yet; reported as not checked and left out of the score |
@@ -28,7 +30,7 @@ spec are stubs or not started. No hype — details below.
 | Prometheus / DCGM Exporter ingest | ❌ Not started | Spec-only (§13.3) |
 | HTML / PDF reports | ❌ Not started | Markdown + JSON only |
 
-**Test coverage:** 54 tests pass (`cargo test`), including end-to-end `check node` runs with stand-in `nvidia-smi` and `dcgmi`; one golden DCGM sample in `testdata/`.
+**Test coverage:** 72 tests pass (`cargo test`), including end-to-end `check node` runs with stand-in `nvidia-smi` and `dcgmi`, signing tamper and strip tests, and the Wycheproof ML-DSA-65 vectors; one golden DCGM sample in `testdata/`.
 No hardware CI — GPU paths degrade gracefully on machines without NVIDIA tooling.
 
 ## Why this exists (competition is real and mostly free)
@@ -109,6 +111,31 @@ profile's level does not count. Raw `nvidia-smi` and `dcgmi` output is kept in t
 file with its own SHA-256 (redacted copies are marked and re-hashed), and each evidence
 item carries the time it was captured.
 
+## Signing and verification
+
+```bash
+nodeproof keys generate --out ./keys          # nodeproof-signing.key (0600) + nodeproof-signing.pub.json
+nodeproof check node --profile nvidia-inference --nonce <HEX> --sign-key ./keys/nodeproof-signing.key
+# prints signed_run: <data_dir>/signed/<run_id>.json and receipt_id: <sha256>
+
+# On any other machine, with only the signed run and the public key:
+nodeproof report verify --envelope <run_id>.json --public-key nodeproof-signing.pub.json --expect-nonce <HEX>
+```
+
+The run is signed at the end of `check node`, over the RFC 8785 canonical JSON of the whole
+run (verdict, score, policy hash, node and GPU identity, evidence and raw-output hashes, tool
+provenance, nonce, timestamps) plus the suite ID, a FIPS 204 context string, the key
+fingerprint and the signing time. Both an Ed25519 and an ML-DSA-65 signature are required:
+a missing half or an unknown suite is `UNVERIFIABLE` (exit 4), any mismatch is `INVALID`
+(exit 3), and only both valid is `VALID` (exit 0). There is no Ed25519-only mode. The
+receipt ID is the SHA-256 of the signed bytes, never of signature bytes. Get the signer's
+public key from them directly; the copy inside a signed run is never trusted on its own.
+
+Markdown and JSON reports are renderings: they name the signed run and its receipt ID, and
+the signed run file is what verifies. A redacted report is not covered by the signature and
+says so. `report generate --signing-key-env` still offers the older shared-secret keyed hash
+(`keyed_hash_tag`), which only holders of the secret can check; it is not a signature.
+
 ## Layout
 
 ```text
@@ -116,6 +143,7 @@ crates/cli/      CLI surface, scoring orchestration, reports, redaction, exit co
 crates/core/     config, host scan, policy loader, JSON-file run store, verdict/score types
 crates/nvidia/   nvidia-smi inventory, dcgmi detect/diagnose/parse, telemetry window
 crates/report/   Markdown rendering (JSON reports are built in cli)
+crates/sign/     hybrid Ed25519 + ML-DSA-65 signed envelopes, verification, Wycheproof vectors
 docs/            technical spec + per-area notes (many still spec-only)
 examples/        sample configs, scoring policies
 testdata/        golden DCGM diagnostic sample for offline tests

@@ -1,0 +1,23 @@
+[package]
+name = "nodeproof-sign"
+version = "0.1.0"
+edition = "2024"
+description = "Hybrid Ed25519 + ML-DSA-65 signing and verification for NodeProof reports"
+
+[dependencies]
+anyhow.workspace = true
+humantime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64 = "0.23.1"
+# Version floors (PIVOT_PLAN.md item 0): ml-dsa >= 0.1.2, the first stable line
+# after the CVE-2026-24850 (repeated hints) and GHSA-h37v-hp6w-2pp8 (UseHint)
+# fixes; 0.1.3 adds the Cortex-M3 constant-time fix.
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+serde_json_canonicalizer = "0.4.1"
+
+
+[dev-dependencies]
+base64 = "0.23.1"
