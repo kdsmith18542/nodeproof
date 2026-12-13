@@ -39,12 +39,36 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
         score_lines.push_str("- No score breakdown available\n");
     } else {
         for category in &run.score_breakdown {
-            score_lines.push_str(&format!(
-                "- {}: {} (weight {}%, weighted {:.1})\n",
-                category.category,
-                category.category_score,
-                category.weight_percent,
-                category.weighted_points
+            let required = if category.required { ", required" } else { "" };
+            if category.evidenced {
+                score_lines.push_str(&format!(
+                    "- {}: {} (weight {}%{required}, weighted {:.1})\n",
+                    category.category,
+                    category.category_score,
+                    category.weight_percent,
+                    category.weighted_points
+                ));
+            } else {
+                score_lines.push_str(&format!(
+                    "- {}: not checked (weight {}%{required}, no points)\n",
+                    category.category, category.weight_percent
+                ));
+            }
+        }
+    }
+
+    let mut raw_lines = String::new();
+    if run.raw_evidence.is_empty() {
+        raw_lines.push_str("- None\n");
+    } else {
+        for raw in &run.raw_evidence {
+            raw_lines.push_str(&format!(
+                "- {} @ {}: sha256 {}{} ({} bytes kept in the run file)\n",
+                raw.source,
+                raw.captured_at,
+                raw.sha256,
+                if raw.redacted { ", redacted" } else { "" },
+                raw.content.len()
             ));
         }
     }
@@ -103,7 +127,8 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
          ## 4. Score Summary\n{}\n\
          ## 10. Findings\n{}\n\
          ## 12. Evidence Index\n{}\n\
-         ## 14. Appendix: Raw Command Summaries\n{}\n",
+         ## 14. Appendix: Raw Command Summaries\n{}\n\
+         ## 15. Appendix: Raw Tool Output\n{}\n",
         run.verdict,
         run.score
             .map(|score| score.to_string())
@@ -122,7 +147,8 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
         score_lines,
         findings_lines,
         evidence_lines,
-        command_lines
+        command_lines,
+        raw_lines
     )
 }
 

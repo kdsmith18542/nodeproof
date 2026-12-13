@@ -1,6 +1,6 @@
 //! End-to-end checks for `nodeproof check node` with stand-in `nvidia-smi` and
-//! `dcgmi` scripts (PIVOT_PLAN.md item 0a acceptance tests). Unix only, since
-//! the stand-ins are shell scripts.
+//! `dcgmi` scripts (PIVOT_PLAN.md items 0a and 0b acceptance tests). Unix
+//! only, since the stand-ins are shell scripts.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -25,11 +25,24 @@ case "$1" in
 esac
 "#;
 
+/// Stand-in `dcgmi`. `diag -r N -j` prints the tests level N runs, each with
+/// status `$FAKE_DCGM_STATUS` (default Pass), except `$FAKE_DCGM_SKIP`, which
+/// is reported as skipped, and exits with `$FAKE_DCGM_EXIT` (default 0).
 const FAKE_DCGMI: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "dcgmi version 3.3.5"; exit 0; fi
 if [ "$1" = "diag" ]; then
-  echo "{\"tests\":[{\"name\":\"software\",\"results\":[{\"status\":\"${FAKE_DCGM_STATUS:-Pass}\"}]}]}"
-  exit 0
+  level="$3"
+  names="software"
+  [ "$level" -ge 2 ] && names="$names memory pcie"
+  [ "$level" -ge 3 ] && names="$names diagnostic memory_bandwidth targeted_stress targeted_power"
+  out=""
+  for n in $names; do
+    s="${FAKE_DCGM_STATUS:-Pass}"
+    [ "$n" = "$FAKE_DCGM_SKIP" ] && s="Skip"
+    out="$out{\"name\":\"$n\",\"results\":[{\"status\":\"$s\"}]},"
+  done
+  echo "{\"tests\":[${out%,}]}"
+  exit "${FAKE_DCGM_EXIT:-0}"
 fi
 exit 2
 "#;
@@ -235,4 +248,126 @@ fn nonce_is_recorded_and_validated() {
 
     let bad = sandbox.check(&["--nonce", "not-hex"], &[]);
     assert_eq!(bad.status.code(), Some(6));
+}
+
+fn finding_ids(run: &Value) -> Vec<String> {
+    run["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn category<'a>(run: &'a Value, name: &str) -> &'a Value {
+    run["score_breakdown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["category"] == name)
+        .unwrap_or_else(|| panic!("no category {name}"))
+}
+
+#[test]
+fn commissioning_without_a_telemetry_window_is_unknown() {
+    let sandbox = Sandbox::new("no-telemetry");
+    let output = sandbox.check(&["--profile", "commissioning"], &[]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert_eq!(run["verdict"], "unknown");
+    assert!(run["score"].is_null());
+    let ids = finding_ids(&run);
+    assert!(ids.contains(&"insufficient-evidence".to_string()));
+    assert!(ids.contains(&"telemetry-required".to_string()));
+    assert_eq!(category(&run, "Thermal stability")["evidenced"], false);
+}
+
+#[test]
+fn commissioning_with_full_level_3_and_telemetry_is_ready() {
+    let sandbox = Sandbox::new("full-commissioning");
+    let output = sandbox.check(&["--profile", "commissioning", "--duration", "1s"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert_eq!(run["verdict"], "ready");
+    assert!(
+        run["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["summary"].as_str().unwrap().contains("diag -r 3 -j"))
+    );
+
+    // Unchecked categories add no points; the rest still sum to the score.
+    let memory = category(&run, "Memory/ECC/error indicators");
+    assert_eq!(memory["evidenced"], false);
+    assert_eq!(memory["weighted_points"], 0.0);
+    let total: f64 = run["score_breakdown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["weighted_points"].as_f64().unwrap())
+        .sum();
+    assert_eq!(total.round() as u64, run["score"].as_u64().unwrap());
+
+    // The raw DCGM output is kept, with a hash that matches it.
+    let raw = run["raw_evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["source"] == "dcgmi.diag")
+        .expect("raw dcgmi output kept");
+    assert!(raw["content"].as_str().unwrap().contains("targeted_power"));
+    assert_eq!(raw["sha256"].as_str().unwrap().len(), 64);
+}
+
+#[test]
+fn inference_at_dcgm_level_2_can_be_ready() {
+    let sandbox = Sandbox::new("inference-ready");
+    let output = sandbox.check(&["--profile", "nvidia-inference"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+#[test]
+fn dcgm_error_exit_is_never_ready() {
+    // 226 is DCGM's "the diagnostic ran and reported an error" status. The
+    // JSON still says pass, which used to be enough for Ready.
+    let sandbox = Sandbox::new("dcgm-exit");
+    let output = sandbox.check(
+        &["--profile", "nvidia-inference"],
+        &[("FAKE_DCGM_EXIT", "226")],
+    );
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert!(finding_ids(&run).contains(&"dcgm-diagnostic-insufficient".to_string()));
+    assert_eq!(
+        category(&run, "DCGM health/diagnostics")["evidenced"],
+        false
+    );
+}
+
+#[test]
+fn skipped_required_dcgm_test_is_not_a_pass() {
+    let sandbox = Sandbox::new("dcgm-skip");
+    let output = sandbox.check(
+        &["--profile", "nvidia-inference"],
+        &[("FAKE_DCGM_SKIP", "memory")],
+    );
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+}
+
+#[test]
+fn dcgm_level_below_the_profile_does_not_count() {
+    let sandbox = Sandbox::new("dcgm-low-level");
+    let output = sandbox.check(&["--profile", "nvidia-inference", "--dcgm-level", "1"], &[]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+}
+
+#[test]
+fn missing_dcgm_gives_unknown_not_a_partial_score() {
+    let sandbox = Sandbox::new("no-dcgm");
+    std::fs::remove_file(sandbox.root.join("bin/dcgmi")).unwrap();
+    let output = sandbox.check(&["--profile", "nvidia-inference"], &[]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert_eq!(run["verdict"], "unknown");
 }

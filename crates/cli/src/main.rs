@@ -4,20 +4,24 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use humantime::{format_rfc3339_seconds, parse_duration, parse_rfc3339};
 use nodeproof_core::{
-    ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuIdentity, NodeCheckRun,
-    ScoreBreakdownItem, ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs,
-    hardware_fingerprint, list_runs, load_config, load_latest_run, load_policy, load_run, new_run,
-    normalize_nonce, pin_policy, save_run, scan_local_node, sha256_file,
+    ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuIdentity, NodeCheckRun, RawEvidence,
+    ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs, hardware_fingerprint,
+    list_runs, load_config, load_latest_run, load_policy, load_run, new_run, normalize_nonce,
+    now_timestamp, pin_policy, save_run, scan_local_node, sha256_file,
 };
 use nodeproof_nvidia::{
-    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, collect_telemetry_window_with_bin,
-    contains_permission_denied, detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info,
-    run_dcgm_diagnostic_with_bin,
+    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm,
+    collect_telemetry_window_with_bin, contains_permission_denied, detect_dcgm_with_bin,
+    detect_inventory_with_bin, plugin_info, run_dcgm_diagnostic_with_bin,
 };
 use nodeproof_report::render_run_markdown;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
+
+mod scoring;
+
+use scoring::{CategoryInput, decide, requirements_for_profile};
 
 #[derive(Debug, Parser)]
 #[command(name = "nodeproof")]
@@ -107,6 +111,11 @@ enum CheckCommands {
         /// buyer can tell this run from a replayed older one.
         #[arg(long)]
         nonce: Option<String>,
+        /// DCGM diagnostic level to run (1-4). Defaults to the level the
+        /// profile requires: 3 for commissioning and training, 2 otherwise.
+        /// A run below the profile's level does not count as evidence.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+        dcgm_level: Option<u8>,
     },
 }
 
@@ -120,7 +129,12 @@ enum TestCommands {
 
 #[derive(Debug, Subcommand)]
 enum NvidiaTestCommands {
-    Dcgm,
+    Dcgm {
+        /// DCGM diagnostic level (1-4). A pass counts only if every test
+        /// that level requires ran and `dcgmi` exited 0.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=4))]
+        level: u8,
+    },
     TelemetryWindow {
         #[arg(long, default_value = "120s")]
         duration: String,
@@ -209,6 +223,7 @@ fn run() -> Result<()> {
                 duration,
                 policy: policy_arg,
                 nonce,
+                dcgm_level,
             } => {
                 let nonce = nonce
                     .as_deref()
@@ -234,7 +249,7 @@ fn run() -> Result<()> {
                             policy_record.file_sha256.as_deref().unwrap_or("unknown"),
                             policy_record.policy_sha256
                         ),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "operator-provided",
                     ));
                 } else {
@@ -244,7 +259,7 @@ fn run() -> Result<()> {
                             "using {} (policy_sha256={})",
                             policy_record.source, policy_record.policy_sha256
                         ),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "inferred",
                     ));
                 }
@@ -262,13 +277,13 @@ fn run() -> Result<()> {
                         profile_weights.container,
                         profile_weights.evidence
                     ),
-                    run.started_at.clone(),
+                    now_timestamp(),
                     "inferred",
                 ));
                 run.evidence.push(EvidenceItem::new(
                     "command.nvidia-smi.inventory",
                     "nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader,nounits",
-                    run.started_at.clone(),
+                    now_timestamp(),
                     "inferred",
                 ));
 
@@ -283,7 +298,7 @@ fn run() -> Result<()> {
                     run.evidence.push(EvidenceItem::new(
                         "command.nvidia-smi.telemetry",
                         "nvidia-smi --query-gpu=temperature.gpu,power.draw,utilization.gpu --format=csv,noheader,nounits",
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "inferred",
                     ));
                     let telemetry = if nvidia_smi_enabled {
@@ -308,7 +323,7 @@ fn run() -> Result<()> {
                             "available={}, samples={}, duration_seconds={}",
                             telemetry.available, telemetry.sample_count, telemetry.duration_seconds
                         ),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "observed-telemetry",
                     ));
                     if !telemetry.available {
@@ -370,12 +385,21 @@ fn run() -> Result<()> {
                     run.evidence.push(EvidenceItem::new(
                         "operator.duration",
                         duration,
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "operator-provided",
                     ));
                 }
 
-                let verdict = if !config.plugins.nvidia.enabled {
+                let requirements = requirements_for_profile(&profile);
+                let dcgm_level = dcgm_level.unwrap_or(requirements.dcgm_level);
+                // Scores stay `None` until something is actually measured
+                // (plan item 0b): no evidence, no points.
+                let mut inventory_score: Option<u32> = None;
+                let mut driver_score: Option<u32> = None;
+                let mut dcgm_score: Option<u32> = None;
+                let mut collectors_ran = false;
+
+                if !config.plugins.nvidia.enabled {
                     run.findings.push(Finding {
                         id: "plugin-disabled".to_string(),
                         severity: FindingSeverity::Warning,
@@ -384,7 +408,6 @@ fn run() -> Result<()> {
                         detail: "No NVIDIA checks were executed.".to_string(),
                         remediation: Some("Enable plugins.nvidia in nodeproof.yaml".to_string()),
                     });
-                    Verdict::Unknown
                 } else if !nvidia_smi_enabled {
                     run.findings.push(Finding {
                         id: "nvidia-smi-disabled".to_string(),
@@ -398,25 +421,17 @@ fn run() -> Result<()> {
                                 .to_string(),
                         ),
                     });
-                    run.score_breakdown = vec![
-                        build_category("GPU detection and inventory", profile_weights.inventory, 0),
-                        build_category("Driver/runtime compatibility", profile_weights.driver, 0),
-                        build_category("DCGM health/diagnostics", profile_weights.dcgm, 0),
-                        build_category("Thermal stability", profile_weights.thermal, 0),
-                        build_category("Power stability", profile_weights.power, 0),
-                        build_category("Memory/ECC/error indicators", profile_weights.memory, 0),
-                        build_category("Container/workload access", profile_weights.container, 0),
-                        build_category(
-                            "Evidence completeness/freshness",
-                            profile_weights.evidence,
-                            evidence_category_score(run.evidence.len()),
-                        ),
-                    ];
-                    Verdict::Unknown
                 } else {
+                    collectors_ran = true;
                     let inventory = detect_inventory_with_bin("nvidia-smi");
                     inventory_seen = Some(inventory.clone());
                     run.gpus = gpu_identities(&inventory);
+                    if !inventory.raw_output.is_empty() {
+                        run.raw_evidence.push(RawEvidence::new(
+                            "nvidia-smi.inventory",
+                            inventory.raw_output.clone(),
+                        ));
+                    }
                     let gpu_available = inventory.available;
                     let driver_ok = gpu_available
                         && inventory
@@ -432,21 +447,27 @@ fn run() -> Result<()> {
                     run.evidence.push(EvidenceItem::new(
                         "nvidia.inventory",
                         format!(
-                            "available={}, gpu_count={}",
+                            "available={}, gpu_count={}, fields={}, raw_sha256={}",
                             inventory.available,
-                            inventory.gpus.len()
+                            inventory.gpus.len(),
+                            inventory.query_fields,
+                            run.raw_evidence
+                                .last()
+                                .filter(|raw| raw.source == "nvidia-smi.inventory")
+                                .map(|raw| raw.sha256.as_str())
+                                .unwrap_or("none")
                         ),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "observed-telemetry",
                     ));
 
                     if !inventory.available {
-                        if inventory
+                        let blocked = inventory
                             .error
                             .as_ref()
                             .map(|message| contains_permission_denied(message))
-                            .unwrap_or(false)
-                        {
+                            .unwrap_or(false);
+                        if blocked {
                             permission_denied = true;
                             run.findings.push(Finding {
                                 id: "gpu-inventory-permission-denied".to_string(),
@@ -459,6 +480,10 @@ fn run() -> Result<()> {
                                         .to_string(),
                                 ),
                             });
+                        } else {
+                            // nvidia-smi answered and reported no GPU: that is
+                            // a measured result, not missing evidence.
+                            inventory_score = Some(0);
                         }
                         run.findings.push(Finding {
                             id: "no-gpu-detected".to_string(),
@@ -473,42 +498,12 @@ fn run() -> Result<()> {
                                     .to_string(),
                             ),
                         });
-                        run.score_breakdown = vec![
-                            build_category(
-                                "GPU detection and inventory",
-                                profile_weights.inventory,
-                                0,
-                            ),
-                            build_category(
-                                "Driver/runtime compatibility",
-                                profile_weights.driver,
-                                0,
-                            ),
-                            build_category("DCGM health/diagnostics", profile_weights.dcgm, 0),
-                            build_category("Thermal stability", profile_weights.thermal, 0),
-                            build_category("Power stability", profile_weights.power, 0),
-                            build_category(
-                                "Memory/ECC/error indicators",
-                                profile_weights.memory,
-                                0,
-                            ),
-                            build_category(
-                                "Container/workload access",
-                                profile_weights.container,
-                                0,
-                            ),
-                            build_category(
-                                "Evidence completeness/freshness",
-                                profile_weights.evidence,
-                                40,
-                            ),
-                        ];
                         if policy.hard_fail.no_gpu_detected {
-                            Verdict::Failed
-                        } else {
-                            Verdict::Unknown
+                            hard_fail = true;
                         }
                     } else {
+                        inventory_score = Some(100);
+                        driver_score = Some(if driver_ok { 100 } else { 40 });
                         run.findings.push(Finding {
                             id: "gpu-detected".to_string(),
                             severity: FindingSeverity::Pass,
@@ -540,8 +535,7 @@ fn run() -> Result<()> {
                                 detail: "dcgm checks disabled by config".to_string(),
                             }
                         };
-                        let dcgm_available = dcgm.available;
-                        if dcgm_available {
+                        if dcgm.available {
                             dcgm_version = dcgm
                                 .detail
                                 .lines()
@@ -549,23 +543,16 @@ fn run() -> Result<()> {
                                 .find(|line| !line.is_empty())
                                 .map(str::to_string);
                         }
-                        let mut dcgm_score = if dcgm_available {
-                            100
-                        } else if config.scoring.hard_fail_on_missing_dcgm {
-                            0
-                        } else {
-                            55
-                        };
                         run.evidence.push(EvidenceItem::new(
                             "nvidia.dcgm",
                             format!("available={}", dcgm.available),
-                            run.started_at.clone(),
+                            now_timestamp(),
                             "trusted-tool",
                         ));
                         run.evidence.push(EvidenceItem::new(
                             "command.dcgmi.version",
                             format!("{dcgmi_bin} --version"),
-                            run.started_at.clone(),
+                            now_timestamp(),
                             "inferred",
                         ));
 
@@ -578,25 +565,28 @@ fn run() -> Result<()> {
                                 detail: dcgm.detail,
                                 remediation: None,
                             });
-                            let dcgm_diag = run_dcgm_diagnostic_with_bin(&dcgmi_bin);
+                            let dcgm_diag = run_dcgm_diagnostic_with_bin(&dcgmi_bin, dcgm_level);
+                            let raw = RawEvidence::new("dcgmi.diag", dcgm_diag.raw_output.clone());
                             run.evidence.push(EvidenceItem::new(
                                 "nvidia.dcgm.diagnostic",
-                                dcgm_diag.summary.clone(),
-                                run.started_at.clone(),
+                                format!("{} raw_sha256={}", dcgm_diag.summary, raw.sha256),
+                                now_timestamp(),
                                 "trusted-tool",
                             ));
+                            run.raw_evidence.push(raw);
                             run.evidence.push(EvidenceItem::new(
                                 "command.dcgmi.diag",
-                                format!("{dcgmi_bin} diag -r 1 -j"),
-                                run.started_at.clone(),
+                                format!("{dcgmi_bin} diag -r {} -j", dcgm_diag.level),
+                                now_timestamp(),
                                 "inferred",
                             ));
                             if dcgm_diag.permission_denied {
                                 permission_denied = true;
                             }
-                            match dcgm_diag.verdict {
+                            let assessment = assess_dcgm(&dcgm_diag, requirements.dcgm_level);
+                            dcgm_score = assessment.score;
+                            match assessment.verdict {
                                 DcgmDiagnosticVerdict::Pass => {
-                                    dcgm_score = 100;
                                     run.findings.push(Finding {
                                         id: "dcgm-diagnostic-pass".to_string(),
                                         severity: FindingSeverity::Pass,
@@ -607,7 +597,6 @@ fn run() -> Result<()> {
                                     });
                                 }
                                 DcgmDiagnosticVerdict::Warn => {
-                                    dcgm_score = 75;
                                     run.findings.push(Finding {
                                         id: "dcgm-diagnostic-warning".to_string(),
                                         severity: FindingSeverity::Warning,
@@ -620,7 +609,6 @@ fn run() -> Result<()> {
                                     });
                                 }
                                 DcgmDiagnosticVerdict::Fail => {
-                                    dcgm_score = 20;
                                     if policy.hard_fail.critical_dcgm_failure {
                                         hard_fail = true;
                                     }
@@ -636,52 +624,53 @@ fn run() -> Result<()> {
                                     });
                                 }
                                 DcgmDiagnosticVerdict::Unknown => {
-                                    dcgm_score = 60;
                                     run.findings.push(Finding {
-                                        id: "dcgm-diagnostic-unknown".to_string(),
-                                        severity: FindingSeverity::Warning,
+                                        id: "dcgm-diagnostic-insufficient".to_string(),
+                                        severity: FindingSeverity::Critical,
                                         category: "diagnostics".to_string(),
-                                        title: "DCGM diagnostic verdict unknown".to_string(),
-                                        detail: dcgm_diag.summary,
-                                        remediation: Some(
-                                            "Re-run diagnostics and inspect raw DCGM output."
-                                                .to_string(),
+                                        title: "DCGM diagnostic does not count as evidence".to_string(),
+                                        detail: format!(
+                                            "{} Problems: {}.",
+                                            dcgm_diag.summary,
+                                            assessment.problems.join("; ")
                                         ),
+                                        remediation: Some(format!(
+                                            "Re-run `dcgmi diag -r {} -j` until every required test runs and dcgmi exits 0.",
+                                            requirements.dcgm_level
+                                        )),
                                     });
                                 }
                             }
-                        } else if config.scoring.hard_fail_on_missing_dcgm {
-                            if contains_permission_denied(&dcgm.detail) {
-                                permission_denied = true;
-                                dcgm_score = 20;
-                            }
-                            run.findings.push(Finding {
-                                id: "dcgm-missing-hard-fail".to_string(),
-                                severity: FindingSeverity::Critical,
-                                category: "diagnostics".to_string(),
-                                title: "DCGM missing (hard fail policy)".to_string(),
-                                detail: dcgm.detail,
-                                remediation: Some(
-                                    "Install DCGM and ensure `dcgmi` is in PATH.".to_string(),
-                                ),
-                            });
-                            if policy.hard_fail.critical_dcgm_failure {
-                                hard_fail = true;
+                            if !assessment.skipped_optional.is_empty() {
+                                run.findings.push(Finding {
+                                    id: "dcgm-optional-tests-skipped".to_string(),
+                                    severity: FindingSeverity::Info,
+                                    category: "diagnostics".to_string(),
+                                    title: "Some optional DCGM tests did not run".to_string(),
+                                    detail: assessment.skipped_optional.join(", "),
+                                    remediation: None,
+                                });
                             }
                         } else {
                             if contains_permission_denied(&dcgm.detail) {
                                 permission_denied = true;
-                                dcgm_score = 35;
+                            }
+                            let hard = config.scoring.hard_fail_on_missing_dcgm;
+                            if hard && policy.hard_fail.critical_dcgm_failure {
+                                hard_fail = true;
                             }
                             run.findings.push(Finding {
-                                id: "dcgm-missing-warning".to_string(),
-                                severity: FindingSeverity::Warning,
+                                id: if hard {
+                                    "dcgm-missing-hard-fail".to_string()
+                                } else {
+                                    "dcgm-missing".to_string()
+                                },
+                                severity: FindingSeverity::Critical,
                                 category: "diagnostics".to_string(),
-                                title: "DCGM not detected".to_string(),
+                                title: "DCGM not available, so no diagnostic evidence".to_string(),
                                 detail: dcgm.detail,
                                 remediation: Some(
-                                    "Install DCGM to increase evidence quality for readiness checks."
-                                        .to_string(),
+                                    "Install DCGM and ensure `dcgmi` is in PATH.".to_string(),
                                 ),
                             });
                         }
@@ -700,126 +689,163 @@ fn run() -> Result<()> {
                                 ),
                             });
                         }
-
-                        run.findings.push(Finding {
-                            id: "container-access-unchecked".to_string(),
-                            severity: FindingSeverity::Info,
-                            category: "container-access".to_string(),
-                            title: "Container runtime GPU access not validated in MVP".to_string(),
-                            detail: "NodeProof scaffolding does not yet execute a container GPU smoke test.".to_string(),
-                            remediation: Some(
-                                "Add runtime-specific GPU container checks in a later milestone.".to_string(),
-                            ),
-                        });
-
-                        let thermal_score = thermal_category_score(
-                            telemetry_summary.as_ref(),
-                            policy.warnings.high_load_temp_celsius,
-                        );
-                        let power_score = power_category_score(telemetry_summary.as_ref());
-                        let mut evidence_score = evidence_category_score(run.evidence.len());
-                        if let Some(staleness) = evaluate_evidence_staleness(
-                            &run,
-                            policy.warnings.evidence_max_age_minutes,
-                        ) {
-                            evidence_score = evidence_score.min(60);
-                            run.findings.push(Finding {
-                                id: "evidence-stale".to_string(),
-                                severity: FindingSeverity::Warning,
-                                category: "evidence".to_string(),
-                                title: "Evidence freshness threshold exceeded".to_string(),
-                                detail: format!(
-                                    "{} evidence item(s) exceeded {} minutes max age (oldest={}m).",
-                                    staleness.stale_count,
-                                    policy.warnings.evidence_max_age_minutes,
-                                    staleness.oldest_age_minutes
-                                ),
-                                remediation: Some(
-                                    "Rerun the check closer to handoff time or lower evidence collection latency."
-                                        .to_string(),
-                                ),
-                            });
-                        }
-                        let inventory_score = if gpu_available { 100 } else { 0 };
-                        let driver_score = if driver_ok {
-                            100
-                        } else if gpu_available {
-                            40
-                        } else {
-                            0
-                        };
-                        let memory_score = if memory_ok { 100 } else { 60 };
-                        let container_score = 80;
-
-                        run.score_breakdown = vec![
-                            build_category(
-                                "GPU detection and inventory",
-                                profile_weights.inventory,
-                                inventory_score,
-                            ),
-                            build_category(
-                                "Driver/runtime compatibility",
-                                profile_weights.driver,
-                                driver_score,
-                            ),
-                            build_category(
-                                "DCGM health/diagnostics",
-                                profile_weights.dcgm,
-                                dcgm_score,
-                            ),
-                            build_category(
-                                "Thermal stability",
-                                profile_weights.thermal,
-                                thermal_score,
-                            ),
-                            build_category("Power stability", profile_weights.power, power_score),
-                            build_category(
-                                "Memory/ECC/error indicators",
-                                profile_weights.memory,
-                                memory_score,
-                            ),
-                            build_category(
-                                "Container/workload access",
-                                profile_weights.container,
-                                container_score,
-                            ),
-                            build_category(
-                                "Evidence completeness/freshness",
-                                profile_weights.evidence,
-                                evidence_score,
-                            ),
-                        ];
-
-                        let weighted_total = run
-                            .score_breakdown
-                            .iter()
-                            .map(|item| item.weighted_points)
-                            .sum::<f64>()
-                            .round() as u32;
-
-                        if hard_fail {
-                            Verdict::Failed
-                        } else if weighted_total >= policy.score_thresholds.ready {
-                            Verdict::Ready
-                        } else if weighted_total >= policy.score_thresholds.degraded {
-                            Verdict::Degraded
-                        } else if weighted_total >= policy.score_thresholds.risky {
-                            Verdict::Risky
-                        } else {
-                            Verdict::Failed
-                        }
                     }
+                }
+
+                if collectors_ran {
+                    run.findings.push(Finding {
+                        id: "memory-ecc-unchecked".to_string(),
+                        severity: FindingSeverity::Info,
+                        category: "memory".to_string(),
+                        title: "ECC and memory error counters not checked yet".to_string(),
+                        detail: "This category is left out of the score until ECC, XID and row-remap checks exist (plan item 1).".to_string(),
+                        remediation: None,
+                    });
+                    run.findings.push(Finding {
+                        id: "container-access-unchecked".to_string(),
+                        severity: FindingSeverity::Info,
+                        category: "container-access".to_string(),
+                        title: "Container GPU access not checked yet".to_string(),
+                        detail: "This category is left out of the score until a container GPU smoke test exists (plan item 2).".to_string(),
+                        remediation: None,
+                    });
+                }
+
+                let telemetry_ok = telemetry_summary.as_ref().filter(|t| t.available);
+                let thermal_score = telemetry_ok
+                    .map(|t| thermal_category_score(t, policy.warnings.high_load_temp_celsius));
+                let power_score = telemetry_ok.map(power_category_score);
+                if requirements.telemetry && telemetry_summary.is_none() && collectors_ran {
+                    run.findings.push(Finding {
+                        id: "telemetry-required".to_string(),
+                        severity: FindingSeverity::Warning,
+                        category: "telemetry".to_string(),
+                        title: "This profile needs a telemetry window".to_string(),
+                        detail: format!(
+                            "Profile {profile} requires thermal and power evidence under load."
+                        ),
+                        remediation: Some(
+                            "Re-run with --duration (for example --duration 10m) while the GPUs are under load."
+                                .to_string(),
+                        ),
+                    });
+                }
+
+                // Staleness is judged after collection, against the time the
+                // run finishes, so slow steps (a long DCGM run) count.
+                let evidence_stale = if let Some(staleness) = evaluate_evidence_staleness(
+                    &run,
+                    std::time::SystemTime::now(),
+                    policy.warnings.evidence_max_age_minutes,
+                ) {
+                    run.findings.push(Finding {
+                        id: "evidence-stale".to_string(),
+                        severity: FindingSeverity::Warning,
+                        category: "evidence".to_string(),
+                        title: "Evidence freshness threshold exceeded".to_string(),
+                        detail: format!(
+                            "{} evidence item(s) exceeded {} minutes max age (oldest={}m).",
+                            staleness.stale_count,
+                            policy.warnings.evidence_max_age_minutes,
+                            staleness.oldest_age_minutes
+                        ),
+                        remediation: Some(
+                            "Rerun the check closer to handoff time or lower evidence collection latency."
+                                .to_string(),
+                        ),
+                    });
+                    true
+                } else {
+                    false
                 };
 
-                let normalized_score = run
-                    .score_breakdown
-                    .iter()
-                    .map(|item| item.weighted_points)
-                    .sum::<f64>()
-                    .round() as u32;
+                let decision = decide(
+                    vec![
+                        CategoryInput {
+                            name: "GPU detection and inventory",
+                            weight: profile_weights.inventory,
+                            score: inventory_score,
+                            required: true,
+                            detail: String::new(),
+                        },
+                        CategoryInput {
+                            name: "Driver/runtime compatibility",
+                            weight: profile_weights.driver,
+                            score: driver_score,
+                            required: true,
+                            detail: String::new(),
+                        },
+                        CategoryInput {
+                            name: "DCGM health/diagnostics",
+                            weight: profile_weights.dcgm,
+                            score: dcgm_score,
+                            required: true,
+                            detail: format!("needs dcgmi diag level {}", requirements.dcgm_level),
+                        },
+                        CategoryInput {
+                            name: "Thermal stability",
+                            weight: profile_weights.thermal,
+                            score: thermal_score,
+                            required: requirements.telemetry,
+                            detail: String::new(),
+                        },
+                        CategoryInput {
+                            name: "Power stability",
+                            weight: profile_weights.power,
+                            score: power_score,
+                            required: requirements.telemetry,
+                            detail: String::new(),
+                        },
+                        CategoryInput {
+                            name: "Memory/ECC/error indicators",
+                            weight: profile_weights.memory,
+                            score: None,
+                            required: false,
+                            detail: "not checked yet (plan item 1)".to_string(),
+                        },
+                        CategoryInput {
+                            name: "Container/workload access",
+                            weight: profile_weights.container,
+                            score: None,
+                            required: false,
+                            detail: "not checked yet (plan item 2)".to_string(),
+                        },
+                    ],
+                    profile_weights.evidence,
+                    evidence_stale,
+                    hard_fail,
+                    &policy.score_thresholds,
+                );
+                if !decision.missing_required.is_empty() && !hard_fail {
+                    run.findings.push(Finding {
+                        id: "insufficient-evidence".to_string(),
+                        severity: FindingSeverity::Critical,
+                        category: "evidence".to_string(),
+                        title: "Not enough evidence for a verdict".to_string(),
+                        detail: format!(
+                            "Profile {profile} needs evidence for: {}.",
+                            decision.missing_required.join(", ")
+                        ),
+                        remediation: Some(
+                            "Fix the findings above and re-run; the verdict stays Unknown until every required check has real results."
+                                .to_string(),
+                        ),
+                    });
+                }
+                run.evidence.push(EvidenceItem::new(
+                    "score.coverage",
+                    format!(
+                        "{}% of the profile's weight was measured; unmeasured categories add no points",
+                        decision.coverage_percent
+                    ),
+                    now_timestamp(),
+                    "inferred",
+                ));
+                run.score_breakdown = decision.breakdown;
+                let verdict = decision.verdict;
                 let run_score = match verdict {
                     Verdict::Unknown => None,
-                    _ => Some(normalized_score),
+                    _ => decision.score,
                 };
                 run.hardware_fingerprint = Some(hardware_fingerprint(&run.node.id, &run.gpus));
                 run.provenance = Some(build_provenance(
@@ -863,13 +889,7 @@ fn run() -> Result<()> {
                 if !run.score_breakdown.is_empty() {
                     println!("score_categories:");
                     for cat in &run.score_breakdown {
-                        println!(
-                            "- {} => {} (weight {}%, weighted {:.1})",
-                            cat.category,
-                            cat.category_score,
-                            cat.weight_percent,
-                            cat.weighted_points
-                        );
+                        println!("{}", format_category(cat));
                     }
                 }
                 println!("saved_run: {}", run_path.display());
@@ -882,7 +902,7 @@ fn run() -> Result<()> {
         },
         Commands::Test { target } => match target {
             TestCommands::Nvidia { target } => match target {
-                NvidiaTestCommands::Dcgm => {
+                NvidiaTestCommands::Dcgm { level } => {
                     let dcgmi_bin = resolve_dcgmi_path(&config);
                     let dcgm =
                         if config.plugins.nvidia.enabled && config.plugins.nvidia.dcgm.enabled {
@@ -894,7 +914,7 @@ fn run() -> Result<()> {
                             }
                         };
                     let diag_result = if dcgm.available {
-                        Some(run_dcgm_diagnostic_with_bin(&dcgmi_bin))
+                        Some(run_dcgm_diagnostic_with_bin(&dcgmi_bin, level))
                     } else {
                         None
                     };
@@ -903,41 +923,40 @@ fn run() -> Result<()> {
                     run.evidence.push(EvidenceItem::new(
                         "command.dcgmi.version",
                         format!("{dcgmi_bin} --version"),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "inferred",
                     ));
                     run.evidence.push(EvidenceItem::new(
                         "nvidia.dcgm",
                         format!("available={}", dcgm.available),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "trusted-tool",
                     ));
                     if let Some(diag) = &diag_result {
+                        let raw = RawEvidence::new("dcgmi.diag", diag.raw_output.clone());
+                        run.raw_evidence.push(raw);
                         run.evidence.push(EvidenceItem::new(
                             "command.dcgmi.diag",
-                            format!("{dcgmi_bin} diag -r 1 -j"),
-                            run.started_at.clone(),
+                            format!("{dcgmi_bin} diag -r {} -j", diag.level),
+                            now_timestamp(),
                             "inferred",
                         ));
                         run.evidence.push(EvidenceItem::new(
                             "nvidia.dcgm.diagnostic",
                             diag.summary.clone(),
-                            run.started_at.clone(),
+                            now_timestamp(),
                             "trusted-tool",
                         ));
                     }
 
-                    let run_verdict = if let Some(diag) = &diag_result {
-                        match diag.verdict {
-                            DcgmDiagnosticVerdict::Pass => Verdict::Ready,
-                            DcgmDiagnosticVerdict::Warn => Verdict::Degraded,
-                            DcgmDiagnosticVerdict::Fail => Verdict::Failed,
-                            DcgmDiagnosticVerdict::Unknown => Verdict::Unknown,
-                        }
-                    } else if dcgm.available {
-                        Verdict::Ready
-                    } else {
-                        Verdict::Unknown
+                    // A pass counts only when assess_dcgm accepts it: JSON
+                    // output, exit status 0 and every required test run.
+                    let assessment = diag_result.as_ref().map(|diag| assess_dcgm(diag, level));
+                    let run_verdict = match assessment.as_ref().map(|a| &a.verdict) {
+                        Some(DcgmDiagnosticVerdict::Pass) => Verdict::Ready,
+                        Some(DcgmDiagnosticVerdict::Warn) => Verdict::Degraded,
+                        Some(DcgmDiagnosticVerdict::Fail) => Verdict::Failed,
+                        _ => Verdict::Unknown,
                     };
 
                     complete_run(&mut run, None, run_verdict.clone());
@@ -946,6 +965,7 @@ fn run() -> Result<()> {
                     let payload = json!({
                         "dcgm_status": &dcgm,
                         "diagnostic": &diag_result,
+                        "assessment": &assessment,
                         "run_id": run.id,
                         "saved_run": run_path.display().to_string(),
                     });
@@ -955,12 +975,7 @@ fn run() -> Result<()> {
                         if diag.permission_denied {
                             std::process::exit(7);
                         }
-                        match diag.verdict {
-                            DcgmDiagnosticVerdict::Pass => std::process::exit(0),
-                            DcgmDiagnosticVerdict::Warn => std::process::exit(1),
-                            DcgmDiagnosticVerdict::Fail => std::process::exit(3),
-                            DcgmDiagnosticVerdict::Unknown => std::process::exit(4),
-                        }
+                        std::process::exit(run_verdict.exit_code());
                     };
 
                     if payload["dcgm_status"]["detail"]
@@ -971,12 +986,6 @@ fn run() -> Result<()> {
                         std::process::exit(7);
                     }
 
-                    if payload["dcgm_status"]["available"]
-                        .as_bool()
-                        .unwrap_or(false)
-                    {
-                        std::process::exit(0);
-                    }
                     std::process::exit(4);
                 }
                 NvidiaTestCommands::TelemetryWindow { duration } => {
@@ -1004,7 +1013,7 @@ fn run() -> Result<()> {
                     run.evidence.push(EvidenceItem::new(
                         "command.nvidia-smi.telemetry",
                         "nvidia-smi --query-gpu=temperature.gpu,power.draw,utilization.gpu --format=csv,noheader,nounits",
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "inferred",
                     ));
                     run.evidence.push(EvidenceItem::new(
@@ -1013,7 +1022,7 @@ fn run() -> Result<()> {
                             "available={}, samples={}, duration_seconds={}",
                             summary.available, summary.sample_count, summary.duration_seconds
                         ),
-                        run.started_at.clone(),
+                        now_timestamp(),
                         "observed-telemetry",
                     ));
                     complete_run(
@@ -1132,13 +1141,7 @@ fn run() -> Result<()> {
                 if !run.score_breakdown.is_empty() {
                     println!("score_categories:");
                     for cat in &run.score_breakdown {
-                        println!(
-                            "- {} => {} (weight {}%, weighted {:.1})",
-                            cat.category,
-                            cat.category_score,
-                            cat.weight_percent,
-                            cat.weighted_points
-                        );
+                        println!("{}", format_category(cat));
                     }
                 }
                 std::process::exit(run.verdict.exit_code());
@@ -1368,13 +1371,20 @@ fn init_tracing(level: &str, format: LogFormat) -> Result<()> {
     Ok(())
 }
 
-fn build_category(category: &str, weight_percent: u32, category_score: u32) -> ScoreBreakdownItem {
-    ScoreBreakdownItem {
-        category: category.to_string(),
-        weight_percent,
-        category_score,
-        weighted_points: category_score as f64 * (weight_percent as f64 / 100.0),
-        detail: String::new(),
+/// One `score_categories` line; unmeasured categories say so instead of
+/// showing a zero that looks like a failed check.
+fn format_category(cat: &nodeproof_core::ScoreBreakdownItem) -> String {
+    let required = if cat.required { ", required" } else { "" };
+    if cat.evidenced {
+        format!(
+            "- {} => {} (weight {}%{required}, weighted {:.1})",
+            cat.category, cat.category_score, cat.weight_percent, cat.weighted_points
+        )
+    } else {
+        format!(
+            "- {} => not checked (weight {}%{required}, no points)",
+            cat.category, cat.weight_percent
+        )
     }
 }
 
@@ -1490,13 +1500,8 @@ fn build_provenance(
     }
 }
 
-fn thermal_category_score(telemetry: Option<&TelemetrySummary>, high_load_threshold: u32) -> u32 {
-    let Some(telemetry) = telemetry else {
-        return 60;
-    };
-    if !telemetry.available {
-        return 50;
-    }
+/// Thermal score from a telemetry window that actually collected samples.
+fn thermal_category_score(telemetry: &TelemetrySummary, high_load_threshold: u32) -> u32 {
     let Some(max_temp) = telemetry.temperature_max_c else {
         return 60;
     };
@@ -1511,13 +1516,8 @@ fn thermal_category_score(telemetry: Option<&TelemetrySummary>, high_load_thresh
     }
 }
 
-fn power_category_score(telemetry: Option<&TelemetrySummary>) -> u32 {
-    let Some(telemetry) = telemetry else {
-        return 70;
-    };
-    if !telemetry.available {
-        return 60;
-    }
+/// Power score from a telemetry window that actually collected samples.
+fn power_category_score(telemetry: &TelemetrySummary) -> u32 {
     match telemetry.power_avg_w {
         Some(watts) if watts <= 250.0 => 90,
         Some(watts) if watts <= 350.0 => 80,
@@ -1526,29 +1526,18 @@ fn power_category_score(telemetry: Option<&TelemetrySummary>) -> u32 {
     }
 }
 
-fn evidence_category_score(evidence_count: usize) -> u32 {
-    match evidence_count {
-        0..=1 => 40,
-        2..=3 => 70,
-        4..=5 => 85,
-        _ => 95,
-    }
-}
-
 struct EvidenceStaleness {
     stale_count: usize,
     oldest_age_minutes: u64,
 }
 
+/// Count evidence items older than `max_age_minutes` at `reference_at`
+/// (normally the moment collection finished).
 fn evaluate_evidence_staleness(
     run: &NodeCheckRun,
+    reference_at: std::time::SystemTime,
     max_age_minutes: u32,
 ) -> Option<EvidenceStaleness> {
-    let reference_at = run
-        .ended_at
-        .as_deref()
-        .and_then(parse_rfc3339_to_system_time)
-        .or_else(|| parse_rfc3339_to_system_time(&run.started_at))?;
     let max_age_seconds = (max_age_minutes as u64) * 60;
 
     let mut stale_count = 0usize;
@@ -1657,6 +1646,12 @@ fn apply_redaction(mut run: NodeCheckRun, plan: &RedactionPlan) -> NodeCheckRun 
     }
 
     let hostname_before = run.node.hostname.clone();
+    let serials_before: Vec<String> = run
+        .gpus
+        .iter()
+        .filter_map(|gpu| gpu.serial.clone())
+        .filter(|serial| !serial.is_empty())
+        .collect();
     if plan.hostnames {
         run.node.hostname = "[redacted-hostname]".to_string();
         run.node.id = "[redacted-node-id]".to_string();
@@ -1723,6 +1718,22 @@ fn apply_redaction(mut run: NodeCheckRun, plan: &RedactionPlan) -> NodeCheckRun 
             ev.trust_level = "inferred".to_string();
         }
         ev.refresh_hash();
+    }
+
+    // Raw tool output can hold the same details; a redacted blob gets a new
+    // hash over what is kept and is marked redacted.
+    for raw in &mut run.raw_evidence {
+        let mut content = redact_text(&raw.content, plan, &hostname_before);
+        if plan.serials {
+            for serial in &serials_before {
+                content = content.replace(serial.as_str(), "[redacted-serial]");
+            }
+        }
+        if content != raw.content {
+            raw.content = content;
+            raw.redacted = true;
+            raw.refresh_hash();
+        }
     }
 
     run
@@ -1925,9 +1936,11 @@ mod tests {
             policy: None,
             provenance: None,
             nonce: None,
+            raw_evidence: Vec::new(),
         };
 
-        let stale = evaluate_evidence_staleness(&run, 1).expect("should detect stale evidence");
+        let stale =
+            evaluate_evidence_staleness(&run, now, 1).expect("should detect stale evidence");
         assert_eq!(stale.stale_count, 1);
         assert!(stale.oldest_age_minutes >= 2);
     }

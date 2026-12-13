@@ -17,7 +17,7 @@ pub use policy::{
 };
 pub use run::{
     EvidenceItem, Finding, FindingSeverity, NONCE_MAX_BYTES, NONCE_MIN_BYTES, NodeCheckRun,
-    ScoreBreakdownItem, ToolProvenance, ToolRecord, Verdict, complete_run, list_runs,
-    load_latest_run, load_run, new_run, normalize_nonce, save_run,
+    RawEvidence, ScoreBreakdownItem, ToolProvenance, ToolRecord, Verdict, complete_run, list_runs,
+    load_latest_run, load_run, new_run, normalize_nonce, now_timestamp, save_run,
 };
 pub use scan::{HostFacts, NodeScanResult, scan_local_node};
