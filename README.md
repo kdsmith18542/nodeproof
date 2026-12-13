@@ -67,7 +67,7 @@ Exit codes: `0` ready · `1` degraded · `2` risky · `3` failed · `4` unknown/
 
 ```bash
 cargo build          # debug binary at ./target/debug/nodeproof
-cargo test           # 12 unit tests (core, nvidia, cli)
+cargo test           # unit tests plus end-to-end `check node` tests with stand-in NVIDIA tools
 cargo run -p nodeproof -- --help
 ```
 
@@ -81,6 +81,17 @@ Override per-invocation with `--config <PATH>`. Global flags: `--log-level`, `--
 
 See `nodeproof.yaml`, `examples/configs/nodeproof.yaml`,
 `examples/policies/policy-nvidia-inference.yaml`.
+
+Scoring policy: `check node` uses the built-in policy unless one is named with
+`--policy <FILE>` or `scoring.policy` in the config (a file, or a directory holding
+`policy-<profile>.yaml`). Nothing is read from the current directory unless named, and a
+named policy that is missing or written for another profile is an error (exit 6). Every
+run records the resolved policy, the profile weights and their SHA-256.
+
+Each run also records a stable node ID (hashed `/etc/machine-id`; the hostname is only a
+label), each GPU's UUID, serial, PCI bus ID and VBIOS version, a hardware fingerprint,
+the NodeProof and vendor tool versions and binary hashes, and an optional buyer nonce
+(`check node --nonce <HEX>`, 8 to 64 bytes).
 
 ## Layout
 

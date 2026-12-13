@@ -41,6 +41,15 @@ pub struct GpuInfo {
     pub name: String,
     pub driver_version: String,
     pub memory_total_mb: Option<u64>,
+    /// GPU UUID (`GPU-…`), the identifier that binds a report to a board.
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub pci_bus_id: Option<String>,
+    #[serde(default)]
+    pub vbios_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +58,17 @@ pub struct NvidiaInventory {
     pub gpus: Vec<GpuInfo>,
     pub cuda_version: Option<String>,
     pub error: Option<String>,
+    /// The `--query-gpu` field list that produced `gpus`.
+    #[serde(default)]
+    pub query_fields: String,
 }
+
+/// Fields queried for inventory and identity. All are long-standing
+/// `nvidia-smi --query-gpu` fields; if a driver rejects the list, inventory
+/// falls back to [`LEGACY_INVENTORY_FIELDS`] and records which one it used.
+pub const INVENTORY_FIELDS: &str =
+    "index,name,driver_version,memory.total,uuid,serial,pci.bus_id,vbios_version";
+pub const LEGACY_INVENTORY_FIELDS: &str = "name,driver_version,memory.total";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DcgmStatus {
@@ -93,53 +112,121 @@ pub fn detect_inventory() -> NvidiaInventory {
 }
 
 pub fn detect_inventory_with_bin(nvidia_smi_bin: &str) -> NvidiaInventory {
-    let output = Command::new(nvidia_smi_bin)
-        .args([
-            "--query-gpu=name,driver_version,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-    let output = match output {
-        Ok(output) => output,
+    let extended = query_inventory(nvidia_smi_bin, INVENTORY_FIELDS);
+    let (fields, result) = match extended {
+        Ok(stdout) => (INVENTORY_FIELDS, Ok(stdout)),
+        Err(QueryError::Rejected(_)) => (
+            LEGACY_INVENTORY_FIELDS,
+            query_inventory(nvidia_smi_bin, LEGACY_INVENTORY_FIELDS),
+        ),
+        Err(err) => (INVENTORY_FIELDS, Err(err)),
+    };
+    let stdout = match result {
+        Ok(stdout) => stdout,
         Err(err) => {
             return NvidiaInventory {
                 available: false,
                 gpus: Vec::new(),
                 cuda_version: None,
-                error: Some(err.to_string()),
+                error: Some(err.message()),
+                query_fields: fields.to_string(),
             };
         }
     };
-    if !output.status.success() {
-        return NvidiaInventory {
-            available: false,
-            gpus: Vec::new(),
-            cuda_version: None,
-            error: Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        };
-    }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut gpus = Vec::new();
-    for (index, raw_line) in stdout.lines().enumerate() {
-        let parts: Vec<&str> = raw_line.split(',').map(|part| part.trim()).collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let memory_total_mb = parts.get(2).and_then(|v| v.parse::<u64>().ok());
-        gpus.push(GpuInfo {
-            index,
-            name: parts[0].to_string(),
-            driver_version: parts[1].to_string(),
-            memory_total_mb,
-        });
-    }
+    let gpus = parse_inventory_csv(&stdout, fields == INVENTORY_FIELDS);
     let cuda_version = detect_cuda_version_with_bin(nvidia_smi_bin).ok();
     NvidiaInventory {
         available: !gpus.is_empty(),
         gpus,
         cuda_version,
         error: None,
+        query_fields: fields.to_string(),
+    }
+}
+
+enum QueryError {
+    /// The tool could not be started at all.
+    Spawn(String),
+    /// The tool ran but refused the query (e.g. an unknown field).
+    Rejected(String),
+}
+
+impl QueryError {
+    fn message(self) -> String {
+        match self {
+            QueryError::Spawn(msg) | QueryError::Rejected(msg) => msg,
+        }
+    }
+}
+
+fn query_inventory(nvidia_smi_bin: &str, fields: &str) -> Result<String, QueryError> {
+    let output = Command::new(nvidia_smi_bin)
+        .arg(format!("--query-gpu={fields}"))
+        .arg("--format=csv,noheader,nounits")
+        .output()
+        .map_err(|err| QueryError::Spawn(err.to_string()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let message = if stderr.is_empty() { stdout } else { stderr };
+        return Err(QueryError::Rejected(message));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Parse `nvidia-smi --query-gpu` CSV output. `extended` selects the
+/// [`INVENTORY_FIELDS`] layout; otherwise the [`LEGACY_INVENTORY_FIELDS`] one.
+pub fn parse_inventory_csv(stdout: &str, extended: bool) -> Vec<GpuInfo> {
+    let mut gpus = Vec::new();
+    for (line_no, raw_line) in stdout.lines().enumerate() {
+        let parts: Vec<&str> = raw_line.split(',').map(|part| part.trim()).collect();
+        if extended {
+            if parts.len() < 8 {
+                continue;
+            }
+            gpus.push(GpuInfo {
+                index: parts[0].parse().unwrap_or(line_no),
+                name: parts[1].to_string(),
+                driver_version: parts[2].to_string(),
+                memory_total_mb: parts[3].parse().ok(),
+                uuid: reported(parts[4]),
+                serial: reported(parts[5]),
+                pci_bus_id: reported(parts[6]),
+                vbios_version: reported(parts[7]),
+            });
+        } else {
+            if parts.len() < 2 {
+                continue;
+            }
+            gpus.push(GpuInfo {
+                index: line_no,
+                name: parts[0].to_string(),
+                driver_version: parts[1].to_string(),
+                memory_total_mb: parts.get(2).and_then(|v| v.parse::<u64>().ok()),
+                uuid: None,
+                serial: None,
+                pci_bus_id: None,
+                vbios_version: None,
+            });
+        }
+    }
+    gpus
+}
+
+/// `None` for the placeholders nvidia-smi prints when a field is unavailable.
+fn reported(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            lower.as_str(),
+            "[n/a]" | "n/a" | "[not supported]" | "not supported" | "[unknown error]"
+        )
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -470,7 +557,33 @@ fn is_pass_status(status: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DcgmDiagnosticVerdict, parse_dcgm_diagnostic_result};
+    use super::{DcgmDiagnosticVerdict, parse_dcgm_diagnostic_result, parse_inventory_csv};
+
+    #[test]
+    fn parses_extended_inventory_with_identity_fields() {
+        let stdout = "0, NVIDIA H100 80GB HBM3, 550.54.15, 81559, GPU-4f2c9e1a-0000-1111-2222-333344445555, 1650123456789, 00000000:18:00.0, 96.00.89.00.01\n\
+                      1, NVIDIA GeForce RTX 4090, 550.54.15, 24564, GPU-aa11bb22-cc33-dd44-ee55-ff6677889900, [N/A], 00000000:3B:00.0, 95.02.3C.40.E5\n";
+        let gpus = parse_inventory_csv(stdout, true);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(
+            gpus[0].uuid.as_deref(),
+            Some("GPU-4f2c9e1a-0000-1111-2222-333344445555")
+        );
+        assert_eq!(gpus[0].serial.as_deref(), Some("1650123456789"));
+        assert_eq!(gpus[0].pci_bus_id.as_deref(), Some("00000000:18:00.0"));
+        assert_eq!(gpus[0].memory_total_mb, Some(81559));
+        assert_eq!(gpus[1].serial, None);
+        assert_eq!(gpus[1].vbios_version.as_deref(), Some("95.02.3C.40.E5"));
+    }
+
+    #[test]
+    fn parses_legacy_inventory_without_identity_fields() {
+        let gpus = parse_inventory_csv("NVIDIA H100 80GB HBM3, 550.54.15, 81559\n", false);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "NVIDIA H100 80GB HBM3");
+        assert!(gpus[0].uuid.is_none());
+    }
 
     #[test]
     fn parses_dcgm_json_pass_status() {

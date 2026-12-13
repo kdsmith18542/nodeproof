@@ -4,12 +4,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use humantime::{format_rfc3339_seconds, parse_duration, parse_rfc3339};
 use nodeproof_core::{
-    ConfigPath, EvidenceItem, Finding, FindingSeverity, NodeCheckRun, ScoreBreakdownItem, Verdict,
-    complete_run, ensure_local_dirs, list_runs, load_config, load_latest_run, load_policy,
-    load_run, new_run, save_run, scan_local_node,
+    ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuIdentity, NodeCheckRun,
+    ScoreBreakdownItem, ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs,
+    hardware_fingerprint, list_runs, load_config, load_latest_run, load_policy, load_run, new_run,
+    normalize_nonce, pin_policy, save_run, scan_local_node, sha256_file,
 };
 use nodeproof_nvidia::{
-    DcgmDiagnosticVerdict, TelemetrySummary, collect_telemetry_window_with_bin,
+    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, collect_telemetry_window_with_bin,
     contains_permission_denied, detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info,
     run_dcgm_diagnostic_with_bin,
 };
@@ -97,6 +98,15 @@ enum CheckCommands {
         profile: Option<String>,
         #[arg(long)]
         duration: Option<String>,
+        /// Policy file to score with. Overrides `scoring.policy` in the config;
+        /// without either, the built-in policy is used. Nothing is read from
+        /// the current directory unless named here or in the config.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Relying-party nonce (hex, 8 to 64 bytes), embedded in the run so a
+        /// buyer can tell this run from a replayed older one.
+        #[arg(long)]
+        nonce: Option<String>,
     },
 }
 
@@ -194,30 +204,51 @@ fn run() -> Result<()> {
             }
         },
         Commands::Check { target } => match target {
-            CheckCommands::Node { profile, duration } => {
+            CheckCommands::Node {
+                profile,
+                duration,
+                policy: policy_arg,
+                nonce,
+            } => {
+                let nonce = nonce
+                    .as_deref()
+                    .map(normalize_nonce)
+                    .transpose()
+                    .map_err(|err| anyhow::anyhow!("invalid --nonce: {err}"))?;
                 let profile = profile.unwrap_or_else(|| config.nodeproof.default_profile.clone());
                 let nvidia_smi_enabled = config.plugins.nvidia.nvidia_smi.enabled;
                 let dcgm_enabled = config.plugins.nvidia.dcgm.enabled;
                 let dcgmi_bin = resolve_dcgmi_path(&config);
                 let scan = scan_local_node(&config);
                 let mut run = new_run(scan.node, profile.clone());
-                let (policy, policy_path) = load_policy(&config, &profile)?;
-                if let Some(path) = policy_path {
+                run.nonce = nonce;
+                let loaded_policy = load_policy(&config, &profile, policy_arg.as_deref())?;
+                let profile_weights = weights_for_profile(&profile);
+                let policy_record = pin_policy(&loaded_policy, profile_weights.as_map());
+                let policy = loaded_policy.policy;
+                if let Some(path) = &policy_record.path {
                     run.evidence.push(EvidenceItem::new(
                         "policy.file",
-                        path.display().to_string(),
+                        format!(
+                            "{path} (file_sha256={}, policy_sha256={})",
+                            policy_record.file_sha256.as_deref().unwrap_or("unknown"),
+                            policy_record.policy_sha256
+                        ),
                         run.started_at.clone(),
                         "operator-provided",
                     ));
                 } else {
                     run.evidence.push(EvidenceItem::new(
                         "policy.default",
-                        "using built-in default policy",
+                        format!(
+                            "using {} (policy_sha256={})",
+                            policy_record.source, policy_record.policy_sha256
+                        ),
                         run.started_at.clone(),
                         "inferred",
                     ));
                 }
-                let profile_weights = weights_for_profile(&profile);
+                run.policy = Some(policy_record);
                 run.evidence.push(EvidenceItem::new(
                     "profile.weights",
                     format!(
@@ -244,6 +275,8 @@ fn run() -> Result<()> {
                 let mut hard_fail = false;
                 let mut permission_denied = false;
                 let mut telemetry_summary: Option<TelemetrySummary> = None;
+                let mut inventory_seen: Option<NvidiaInventory> = None;
+                let mut dcgm_version: Option<String> = None;
                 if let Some(duration) = duration {
                     let parsed_duration = parse_duration(&duration)
                         .with_context(|| "invalid --duration format (example: 120s, 5m)")?;
@@ -382,6 +415,8 @@ fn run() -> Result<()> {
                     Verdict::Unknown
                 } else {
                     let inventory = detect_inventory_with_bin("nvidia-smi");
+                    inventory_seen = Some(inventory.clone());
+                    run.gpus = gpu_identities(&inventory);
                     let gpu_available = inventory.available;
                     let driver_ok = gpu_available
                         && inventory
@@ -506,6 +541,14 @@ fn run() -> Result<()> {
                             }
                         };
                         let dcgm_available = dcgm.available;
+                        if dcgm_available {
+                            dcgm_version = dcgm
+                                .detail
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .map(str::to_string);
+                        }
                         let mut dcgm_score = if dcgm_available {
                             100
                         } else if config.scoring.hard_fail_on_missing_dcgm {
@@ -778,10 +821,37 @@ fn run() -> Result<()> {
                     Verdict::Unknown => None,
                     _ => Some(normalized_score),
                 };
+                run.hardware_fingerprint = Some(hardware_fingerprint(&run.node.id, &run.gpus));
+                run.provenance = Some(build_provenance(
+                    &config,
+                    &dcgmi_bin,
+                    inventory_seen.as_ref(),
+                    dcgm_version,
+                ));
                 complete_run(&mut run, run_score, verdict);
                 let run_path = save_run(&config, &run)?;
 
                 println!("run_id: {}", run.id);
+                println!("node_id: {}", run.node.id);
+                if let Some(identity) = run.node.identity.as_ref().filter(|i| !i.stable) {
+                    println!(
+                        "node_id_warning: no stable machine ID found (source={}); this run cannot be tied to a machine",
+                        identity.source
+                    );
+                }
+                println!("gpus: {}", run.gpus.len());
+                if let Some(fingerprint) = &run.hardware_fingerprint {
+                    println!("hardware_fingerprint: {fingerprint}");
+                }
+                if let Some(record) = &run.policy {
+                    println!(
+                        "policy: {} (sha256 {})",
+                        record.source, record.policy_sha256
+                    );
+                }
+                if let Some(nonce) = &run.nonce {
+                    println!("nonce: {nonce}");
+                }
                 println!("profile: {}", run.profile);
                 println!("verdict: {:?}", run.verdict);
                 if let Some(score) = run.score {
@@ -1356,6 +1426,70 @@ fn weights_for_profile(profile: &str) -> ProfileWeights {
     }
 }
 
+impl ProfileWeights {
+    fn as_map(&self) -> std::collections::BTreeMap<String, u32> {
+        std::collections::BTreeMap::from([
+            ("inventory".to_string(), self.inventory),
+            ("driver".to_string(), self.driver),
+            ("dcgm".to_string(), self.dcgm),
+            ("thermal".to_string(), self.thermal),
+            ("power".to_string(), self.power),
+            ("memory".to_string(), self.memory),
+            ("container".to_string(), self.container),
+            ("evidence".to_string(), self.evidence),
+        ])
+    }
+}
+
+fn gpu_identities(inventory: &NvidiaInventory) -> Vec<GpuIdentity> {
+    inventory
+        .gpus
+        .iter()
+        .map(|gpu| GpuIdentity {
+            index: gpu.index,
+            name: gpu.name.clone(),
+            uuid: gpu.uuid.clone(),
+            serial: gpu.serial.clone(),
+            pci_bus_id: gpu.pci_bus_id.clone(),
+            vbios_version: gpu.vbios_version.clone(),
+            driver_version: gpu.driver_version.clone(),
+            memory_total_mb: gpu.memory_total_mb,
+        })
+        .collect()
+}
+
+fn build_provenance(
+    config: &nodeproof_core::Config,
+    dcgmi_bin: &str,
+    inventory: Option<&NvidiaInventory>,
+    dcgm_version: Option<String>,
+) -> ToolProvenance {
+    let current_exe = std::env::current_exe().ok();
+    let mut tools = Vec::new();
+    if config.plugins.nvidia.enabled && config.plugins.nvidia.nvidia_smi.enabled {
+        let mut record = ToolRecord::locate("nvidia-smi", "nvidia-smi");
+        record.version = inventory
+            .and_then(|inv| inv.gpus.first())
+            .map(|gpu| format!("driver {}", gpu.driver_version));
+        tools.push(record);
+    }
+    if config.plugins.nvidia.enabled && config.plugins.nvidia.dcgm.enabled {
+        let mut record = ToolRecord::locate("dcgmi", dcgmi_bin);
+        record.version = dcgm_version;
+        tools.push(record);
+    }
+    ToolProvenance {
+        nodeproof_version: env!("CARGO_PKG_VERSION").to_string(),
+        nodeproof_binary_sha256: current_exe.as_deref().and_then(sha256_file),
+        nodeproof_binary_path: current_exe.map(|p| p.display().to_string()),
+        tools,
+        driver_version: inventory
+            .and_then(|inv| inv.gpus.first())
+            .map(|gpu| gpu.driver_version.clone()),
+        cuda_version: inventory.and_then(|inv| inv.cuda_version.clone()),
+    }
+}
+
 fn thermal_category_score(telemetry: Option<&TelemetrySummary>, high_load_threshold: u32) -> u32 {
     let Some(telemetry) = telemetry else {
         return 60;
@@ -1526,6 +1660,42 @@ fn apply_redaction(mut run: NodeCheckRun, plan: &RedactionPlan) -> NodeCheckRun 
     if plan.hostnames {
         run.node.hostname = "[redacted-hostname]".to_string();
         run.node.id = "[redacted-node-id]".to_string();
+        if let Some(identity) = run.node.identity.as_mut() {
+            identity.node_id = "[redacted-node-id]".to_string();
+            identity.machine_id_sha256 = None;
+            identity.dmi_system_uuid_sha256 = None;
+            identity.dmi_system_serial_sha256 = None;
+        }
+    }
+
+    if plan.serials {
+        for gpu in &mut run.gpus {
+            if gpu.serial.is_some() {
+                gpu.serial = Some("[redacted-serial]".to_string());
+            }
+        }
+        if let Some(identity) = run.node.identity.as_mut() {
+            identity.dmi_system_serial_sha256 = None;
+        }
+    }
+
+    if let Some(provenance) = run.provenance.as_mut() {
+        provenance.nodeproof_binary_path = provenance
+            .nodeproof_binary_path
+            .as_ref()
+            .map(|path| redact_text(path, plan, &hostname_before));
+        for tool in &mut provenance.tools {
+            tool.resolved_path = tool
+                .resolved_path
+                .as_ref()
+                .map(|path| redact_text(path, plan, &hostname_before));
+        }
+    }
+    if let Some(record) = run.policy.as_mut() {
+        record.path = record
+            .path
+            .as_ref()
+            .map(|path| redact_text(path, plan, &hostname_before));
     }
 
     for value in run.node.labels.values_mut() {
@@ -1675,6 +1845,10 @@ fn classify_error_code(err: &anyhow::Error) -> i32 {
         || message.contains("failed reading policy")
         || message.contains("failed parsing policy")
         || message.contains("invalid --duration format")
+        || message.contains("invalid --nonce")
+        || message.contains("policy file")
+        || message.contains("scoring.policy")
+        || message.contains("is for profile")
     {
         return 6;
     }
@@ -1721,6 +1895,7 @@ mod tests {
             id: "run-1".to_string(),
             node: nodeproof_core::HostFacts {
                 id: "node-1".to_string(),
+                identity: None,
                 hostname: "test-host".to_string(),
                 labels: BTreeMap::new(),
                 platform: "linux".to_string(),
@@ -1745,6 +1920,11 @@ mod tests {
                 format_rfc3339_seconds(old).to_string(),
                 "inferred",
             )],
+            gpus: Vec::new(),
+            hardware_fingerprint: None,
+            policy: None,
+            provenance: None,
+            nonce: None,
         };
 
         let stale = evaluate_evidence_staleness(&run, 1).expect("should detect stale evidence");
