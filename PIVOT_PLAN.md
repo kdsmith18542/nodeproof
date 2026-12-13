@@ -103,6 +103,11 @@ untrustworthy artifact. 0a and 0b are what the signature is *about*.
      nonce, it is embedded and signed, so an old report cannot be replayed as fresh.
    Acceptance: two runs on the same box share a node ID; a report from box A cannot be
    mistaken for box B; changing the policy changes the signed policy hash.
+   *Status 2026-12-13: implemented on branch `fix/report-trust-0a`, with end-to-end tests
+   for each acceptance line. Left for later: DMI serial/UUID are recorded only when
+   readable (usually root); the board part number is not queried yet; the policy hash is
+   over compact JSON until item 0 defines canonical signed bytes; the nonce is recorded
+   but only becomes tamper-evident once item 0 signs the run.*
 0. **Real signatures + recipient verification (2–3 days).** First write the signed-bytes
    spec: a versioned report envelope whose signature covers the canonical bytes (RFC 8785
    JSON Canonicalization) of everything except the signature block — verdict, score,

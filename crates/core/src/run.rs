@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{Config, HostFacts};
+use crate::{Config, GpuIdentity, HostFacts, PolicyRecord};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -107,6 +107,96 @@ pub struct NodeCheckRun {
     pub score_breakdown: Vec<ScoreBreakdownItem>,
     pub findings: Vec<Finding>,
     pub evidence: Vec<EvidenceItem>,
+    /// GPUs found by the vendor tool, with their hardware identifiers.
+    #[serde(default)]
+    pub gpus: Vec<GpuIdentity>,
+    /// See [`crate::hardware_fingerprint`]: node ID plus sorted GPU UUIDs.
+    #[serde(default)]
+    pub hardware_fingerprint: Option<String>,
+    /// The policy and weights this run was scored with.
+    #[serde(default)]
+    pub policy: Option<PolicyRecord>,
+    /// Which NodeProof build and which vendor tools produced the evidence.
+    #[serde(default)]
+    pub provenance: Option<ToolProvenance>,
+    /// Relying-party nonce (`check node --nonce`), lowercase hex. Lets a buyer
+    /// tell a fresh run from a replayed old one once reports are signed.
+    #[serde(default)]
+    pub nonce: Option<String>,
+}
+
+/// The NodeProof build and vendor tools behind a run's evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ToolProvenance {
+    pub nodeproof_version: String,
+    #[serde(default)]
+    pub nodeproof_binary_path: Option<String>,
+    #[serde(default)]
+    pub nodeproof_binary_sha256: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<ToolRecord>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub cuda_version: Option<String>,
+}
+
+/// One external program a run called.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolRecord {
+    pub name: String,
+    /// The name or path NodeProof asked for.
+    pub requested: String,
+    /// Where that resolved to, if it was found.
+    #[serde(default)]
+    pub resolved_path: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+impl ToolRecord {
+    /// Resolve `requested` on `PATH` and hash the binary it points to.
+    pub fn locate(name: impl Into<String>, requested: impl Into<String>) -> Self {
+        let requested = requested.into();
+        let resolved = crate::resolve_program(&requested);
+        Self {
+            name: name.into(),
+            sha256: resolved.as_deref().and_then(crate::sha256_file),
+            resolved_path: resolved.map(|p| p.display().to_string()),
+            requested,
+            version: None,
+        }
+    }
+}
+
+/// Minimum and maximum nonce length in bytes (hex is twice as long).
+pub const NONCE_MIN_BYTES: usize = 8;
+pub const NONCE_MAX_BYTES: usize = 64;
+
+/// Validate a relying-party nonce: hex, 8 to 64 bytes. Returns lowercase hex.
+pub fn normalize_nonce(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    let value = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if value.is_empty() || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("nonce must be hex (0-9, a-f)");
+    }
+    if !value.len().is_multiple_of(2) {
+        anyhow::bail!("nonce must have an even number of hex digits");
+    }
+    let bytes = value.len() / 2;
+    if !(NONCE_MIN_BYTES..=NONCE_MAX_BYTES).contains(&bytes) {
+        anyhow::bail!(
+            "nonce must be {NONCE_MIN_BYTES} to {NONCE_MAX_BYTES} bytes ({} to {} hex digits), got {bytes} bytes",
+            NONCE_MIN_BYTES * 2,
+            NONCE_MAX_BYTES * 2
+        );
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +221,11 @@ pub fn new_run(node: HostFacts, profile: String) -> NodeCheckRun {
         score_breakdown: Vec::new(),
         findings: Vec::new(),
         evidence: Vec::new(),
+        gpus: Vec::new(),
+        hardware_fingerprint: None,
+        policy: None,
+        provenance: None,
+        nonce: None,
     }
 }
 
@@ -214,4 +309,32 @@ fn default_trust_level() -> String {
 
 fn default_parser_version() -> String {
     "nodeproof-parser/0.1.0".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_nonce;
+
+    #[test]
+    fn nonce_accepts_hex_and_lowercases() {
+        assert_eq!(
+            normalize_nonce("0xDEADBEEFCAFEF00D").unwrap(),
+            "deadbeefcafef00d"
+        );
+        assert_eq!(normalize_nonce(&"ab".repeat(64)).unwrap(), "ab".repeat(64));
+    }
+
+    #[test]
+    fn nonce_rejects_bad_input() {
+        for bad in [
+            "",
+            "xyz",
+            "abc",
+            "deadbeef",
+            &"ab".repeat(65),
+            "dead beef cafe f00d",
+        ] {
+            assert!(normalize_nonce(bad).is_err(), "accepted {bad:?}");
+        }
+    }
 }

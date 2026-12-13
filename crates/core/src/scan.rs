@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use humantime::format_rfc3339_seconds;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::Config;
+use crate::identity::{NodeIdentity, detect_hostname, detect_node_identity};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeScanResult {
@@ -15,7 +15,11 @@ pub struct NodeScanResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostFacts {
+    /// Stable node ID; equals `identity.node_id` for runs made by v0.1+.
     pub id: String,
+    /// How `id` was derived. Missing in runs saved before item 0a.
+    #[serde(default)]
+    pub identity: Option<NodeIdentity>,
     pub hostname: String,
     pub labels: BTreeMap<String, String>,
     pub platform: String,
@@ -29,9 +33,11 @@ pub struct HostFacts {
 
 pub fn scan_local_node(config: &Config) -> NodeScanResult {
     let now = format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    let identity = detect_node_identity();
     NodeScanResult {
         node: HostFacts {
-            id: format!("node-{}", Uuid::new_v4()),
+            id: identity.node_id.clone(),
+            identity: Some(identity),
             hostname: detect_hostname(),
             labels: default_labels(),
             platform: std::env::consts::OS.to_string(),
@@ -47,12 +53,6 @@ pub fn scan_local_node(config: &Config) -> NodeScanResult {
         profile: config.nodeproof.default_profile.clone(),
         collected_at: now,
     }
-}
-
-fn detect_hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown-host".to_string())
 }
 
 fn default_labels() -> BTreeMap<String, String> {
