@@ -17,7 +17,7 @@ pub struct NodeScanResult {
 pub struct HostFacts {
     /// Stable node ID; equals `identity.node_id` for runs made by v0.1+.
     pub id: String,
-    /// How `id` was derived. Missing in runs saved before item 0a.
+    /// How `id` was derived. Missing in older saved runs.
     #[serde(default)]
     pub identity: Option<NodeIdentity>,
     pub hostname: String,

@@ -392,8 +392,8 @@ fn run() -> Result<()> {
 
                 let requirements = requirements_for_profile(&profile);
                 let dcgm_level = dcgm_level.unwrap_or(requirements.dcgm_level);
-                // Scores stay `None` until something is actually measured
-                // (plan item 0b): no evidence, no points.
+                // Scores stay `None` until something is actually measured:
+                // no evidence, no points.
                 let mut inventory_score: Option<u32> = None;
                 let mut driver_score: Option<u32> = None;
                 let mut dcgm_score: Option<u32> = None;
@@ -698,7 +698,7 @@ fn run() -> Result<()> {
                         severity: FindingSeverity::Info,
                         category: "memory".to_string(),
                         title: "ECC and memory error counters not checked yet".to_string(),
-                        detail: "This category is left out of the score until ECC, XID and row-remap checks exist (plan item 1).".to_string(),
+                        detail: "This category is left out of the score until ECC, XID and row-remap checks exist.".to_string(),
                         remediation: None,
                     });
                     run.findings.push(Finding {
@@ -706,7 +706,7 @@ fn run() -> Result<()> {
                         severity: FindingSeverity::Info,
                         category: "container-access".to_string(),
                         title: "Container GPU access not checked yet".to_string(),
-                        detail: "This category is left out of the score until a container GPU smoke test exists (plan item 2).".to_string(),
+                        detail: "This category is left out of the score until a container GPU smoke test exists.".to_string(),
                         remediation: None,
                     });
                 }
@@ -801,14 +801,14 @@ fn run() -> Result<()> {
                             weight: profile_weights.memory,
                             score: None,
                             required: false,
-                            detail: "not checked yet (plan item 1)".to_string(),
+                            detail: "not checked yet".to_string(),
                         },
                         CategoryInput {
                             name: "Container/workload access",
                             weight: profile_weights.container,
                             score: None,
                             required: false,
-                            detail: "not checked yet (plan item 2)".to_string(),
+                            detail: "not checked yet".to_string(),
                         },
                     ],
                     profile_weights.evidence,

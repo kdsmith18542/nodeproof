@@ -1,4 +1,4 @@
-//! Stable machine and GPU identity for runs (PIVOT_PLAN.md item 0a).
+//! Stable machine and GPU identity for runs.
 //!
 //! A run must say which machine it is about. The node ID is derived from
 //! `/etc/machine-id`, hashed with a NodeProof-specific prefix so the raw ID

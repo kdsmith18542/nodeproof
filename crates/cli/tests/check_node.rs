@@ -1,6 +1,5 @@
 //! End-to-end checks for `nodeproof check node` with stand-in `nvidia-smi` and
-//! `dcgmi` scripts (PIVOT_PLAN.md items 0a and 0b acceptance tests). Unix
-//! only, since the stand-ins are shell scripts.
+//! `dcgmi` scripts. Unix only, since the stand-ins are shell scripts.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -143,8 +142,8 @@ fn policy_file_in_working_directory_is_ignored() {
     )
     .unwrap();
 
-    // DCGM reports a failure. Before item 0a the lenient file above, picked
-    // up silently from the working directory, turned this into Ready.
+    // DCGM reports a failure. The lenient file above sits in the working
+    // directory but is not named, so it must not turn this into Ready.
     let output = sandbox.check(
         &["--profile", "commissioning"],
         &[("FAKE_DCGM_STATUS", "Fail")],

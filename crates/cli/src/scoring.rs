@@ -1,4 +1,4 @@
-//! Verdict rules (PIVOT_PLAN.md item 0b): no evidence, no points.
+//! Verdict rules: no evidence, no points.
 //!
 //! A category with nothing measured is left out of the score instead of
 //! getting a placeholder grade, and a profile's required categories must all

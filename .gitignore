@@ -2,3 +2,8 @@
 /.nodeproof
 /reports
 *.log
+
+# Local planning and agent notes
+/internal/
+/AGENTS.md
+/CLAUDE.md

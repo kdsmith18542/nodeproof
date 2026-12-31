@@ -121,8 +121,7 @@ pub struct PolicyRecord {
     /// Category weights (percent) used by the scoring profile.
     pub weights: BTreeMap<String, u32>,
     /// SHA-256 over the resolved policy and weights (compact JSON, struct
-    /// field order, weights sorted by name). Item 0 replaces this with RFC 8785
-    /// canonical bytes inside the signed envelope.
+    /// field order, weights sorted by name).
     pub policy_sha256: String,
 }
 
