@@ -1,0 +1,296 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nodeproof-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            gate: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            gate: true
+          - name: macos-amd64
+            os: macos-26-intel
+            gate: true
+          - name: windows-amd64
+            os: windows-latest
+            gate: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Build the CLI
+        run: cargo build --locked -p nodeproof
+
+      - name: Conformance gate
+        if: matrix.gate
+        shell: bash
+        env:
+          NODEPROOF_BIN: ${{ github.workspace }}/target/debug/nodeproof
+          NODEPROOF_GATE_PLATFORM: ${{ matrix.name }}
+          NODEPROOF_GATE_OUT: ${{ github.workspace }}/artifacts/gate
+        run: bash scripts/ci-gate.sh
+
+      - name: Write platform status
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          {
+            echo "platform=${{ matrix.name }}"
+            echo "runner=${{ runner.os }}/${{ runner.arch }}"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "commit=$(git rev-parse --short HEAD)"
+          } > artifacts/tested.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nodeproof-test-${{ matrix.name }}
+          path: artifacts/tested.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.gate
+        with:
+          name: nodeproof-gate-${{ matrix.name }}
+          path: artifacts/gate
+          if-no-files-found: error
+
+  package:
+    name: package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+          - name: macos-amd64
+            os: macos-26-intel
+          - name: windows-amd64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Build, package and test the release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          cargo build --locked --release -p nodeproof
+          bin=target/release/nodeproof
+          if [ "${{ runner.os }}" = "Windows" ]; then bin="${bin}.exe"; fi
+          [ -f "$bin" ] || { echo "::error::Missing release binary $bin"; exit 1; }
+
+          rm -rf dist
+          mkdir -p dist
+          stage=$(mktemp -d)
+          archive="nodeproof_${version}_${{ matrix.name }}.tar.gz"
+          cp "$bin" README.md LICENSE "$stage/"
+          tar -C "$stage" -czf "dist/$archive" "$(basename "$bin")" README.md LICENSE
+          rm -rf "$stage"
+
+          # The archive holds exactly the binary, README and licence.
+          expected=$(printf '%s\n' LICENSE README.md "$(basename "$bin")" | LC_ALL=C sort)
+          actual=$(tar -tzf "dist/$archive" | LC_ALL=C sort)
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::Unexpected contents in $archive"
+            echo "expected: $expected"
+            echo "actual: $actual"
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$archive" > "$archive.sha256")
+            (cd dist && sha256sum -c "$archive.sha256")
+          else
+            (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+            (cd dist && shasum -a 256 -c "$archive.sha256")
+          fi
+
+          # Run the packaged binary itself.
+          check=$(mktemp -d)
+          tar -C "$check" -xzf "dist/$archive"
+          "$check/$(basename "$bin")" --version | tee "$check/version.txt"
+          grep -qF "nodeproof ${version}" "$check/version.txt"
+          "$check/$(basename "$bin")" plugins > "$check/plugins.json"
+          grep -qF '"id": "nodeproof.nvidia"' "$check/plugins.json"
+          rm -rf "$check"
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nodeproof-package-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  cross-verify:
+    name: cross-verify conformance outputs
+    needs: [test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nodeproof-gate-*
+          path: gates
+
+      - name: Compare results from Linux x64, Linux arm64 and macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in linux-amd64 linux-arm64 macos-amd64; do
+            d="gates/nodeproof-gate-${name}"
+            test -f "$d/cases.json"
+            test -f "$d/summary.json"
+            grep -qF "\"platform\": \"${name}\"" "$d/summary.json"
+            echo "$name: conformance output present"
+          done
+
+          base=gates/nodeproof-gate-linux-amd64/cases.json
+          for name in linux-arm64 macos-amd64; do
+            if ! cmp -s "$base" "gates/nodeproof-gate-${name}/cases.json"; then
+              echo "::error::Conformance cases differ between linux-amd64 and $name"
+              diff -u "$base" "gates/nodeproof-gate-${name}/cases.json" || true
+              exit 1
+            fi
+            echo "$name: identical verdicts, scores, findings, policy hashes and evidence sources"
+          done
+
+          # Windows cannot run the shell-tool stand-ins; its native unit tests cover
+          # the platform-independent code, and the other three runners must agree.
+          echo "Cross-verification PASS: Linux x64, Linux arm64 and macOS produced identical conformance cases."
+
+  coverage:
+    name: every platform and artifact ran
+    needs: [test, package, cross-verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nodeproof-*
+          path: artifacts
+
+      - name: Check every platform, gate and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          for name in linux-amd64 linux-arm64 macos-amd64 windows-amd64; do
+            f="artifacts/nodeproof-test-${name}/tested.txt"
+            if [ -f "$f" ]; then
+              echo "$name test: $(tr '\n' ' ' < "$f")"
+            else
+              echo "::error::Missing native test status for $name"
+              status=1
+            fi
+          done
+          for name in linux-amd64 linux-arm64 macos-amd64; do
+            if [ ! -f "artifacts/nodeproof-gate-${name}/cases.json" ]; then
+              echo "::error::Missing conformance gate for $name"
+              status=1
+            fi
+          done
+          packages=artifacts
+          count=$(find "$packages" -maxdepth 2 -name 'nodeproof_*.tar.gz' 2>/dev/null | wc -l)
+          if [ "$count" -ne 4 ]; then
+            echo "::error::Expected 4 release archives, found $count"
+            status=1
+          fi
+          for name in linux-amd64 linux-arm64 macos-amd64 windows-amd64; do
+            dir="artifacts/nodeproof-package-${name}"
+            archive=""
+            if [ -d "$dir" ]; then
+              if compgen -G "$dir/nodeproof_*.tar.gz" >/dev/null; then
+                archive=$(compgen -G "$dir/nodeproof_*.tar.gz" | head -n 1)
+              fi
+            fi
+            if [ -z "$archive" ]; then
+              echo "::error::Missing release archive for $name"
+              status=1
+              continue
+            fi
+            (cd "$dir" && sha256sum -c "$(basename "$archive").sha256") || status=1
+          done
+          {
+            echo "### NodeProof platform coverage"
+            echo
+            echo "| Platform | Tests | Conformance gate | Release package |"
+            echo "|---|---:|---:|---:|"
+            for name in linux-amd64 linux-arm64 macos-amd64 windows-amd64; do
+              tests=missing
+              if [ -f "artifacts/nodeproof-test-${name}/tested.txt" ]; then tests=ran; fi
+              gate=n/a
+              if [ -f "artifacts/nodeproof-gate-${name}/cases.json" ]; then gate=ran; fi
+              pkg=missing
+              if compgen -G "artifacts/nodeproof-package-${name}/nodeproof_*.tar.gz" >/dev/null; then pkg=built; fi
+              echo "| $name | $tests | $gate | $pkg |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

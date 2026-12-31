@@ -1,0 +1,55 @@
+name: apple-silicon
+
+# The cross-platform test job from ci.yml on an Apple silicon Mac, once a night.
+# Like DotProof's nightly workflow, this is separate because GitHub-hosted
+# Apple silicon runners are not reliably available for pull requests.
+on:
+  schedule:
+    - cron: "17 4 * * *" # 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apple-silicon:
+    name: Apple silicon
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Build the CLI
+        run: cargo build --locked -p nodeproof
+
+      - name: Conformance gate
+        shell: bash
+        env:
+          NODEPROOF_BIN: ${{ github.workspace }}/target/debug/nodeproof
+          NODEPROOF_GATE_PLATFORM: macos-arm64
+          NODEPROOF_GATE_OUT: ${{ github.workspace }}/artifacts/gate
+        run: bash scripts/ci-gate.sh
