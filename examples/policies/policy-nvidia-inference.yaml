@@ -1,0 +1,14 @@
+profile: nvidia-inference
+score_thresholds:
+  ready: 90
+  degraded: 75
+  risky: 60
+hard_fail:
+  no_gpu_detected: true
+  driver_unusable: true
+  critical_dcgm_failure: true
+  severe_thermal_throttle: true
+warnings:
+  high_idle_temp_celsius: 65
+  high_load_temp_celsius: 85
+  evidence_max_age_minutes: 60

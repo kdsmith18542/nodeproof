@@ -1,0 +1,34 @@
+nodeproof:
+  mode: local
+  data_dir: /var/lib/nodeproof
+  report_dir: ./reports
+  default_profile: nvidia-inference
+
+security:
+  allow_network: false
+  redact:
+    hostnames: false
+    serials: true
+    ips: true
+    usernames: true
+
+plugins:
+  nvidia:
+    enabled: true
+    dcgm:
+      enabled: true
+      dcgmi_path: auto
+    nvidia_smi:
+      enabled: true
+    nccl:
+      enabled: false
+
+scoring:
+  policy: default
+  hard_fail_on_missing_dcgm: false
+
+reports:
+  formats:
+    - markdown
+    - json
+  sign: false

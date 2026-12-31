@@ -1,0 +1,19 @@
+[package]
+name = "nodeproof"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+humantime.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+nodeproof-core = { path = "../core" }
+nodeproof-nvidia = { path = "../nvidia" }
+nodeproof-report = { path = "../report" }

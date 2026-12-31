@@ -1,0 +1,16 @@
+{
+  "tests": [
+    {
+      "name": "pcie",
+      "results": [
+        {
+          "status": "Pass",
+          "info": "All checks passed"
+        }
+      ],
+      "test_summary": {
+        "status": "Pass"
+      }
+    }
+  ]
+}
