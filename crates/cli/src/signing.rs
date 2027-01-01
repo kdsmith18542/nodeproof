@@ -72,20 +72,23 @@ fn write_new(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
     written.with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Replaces the inherited access list with full control for the file's owner
-/// only (`S-1-3-4`, OWNER RIGHTS).
+/// Gives the file's owner full control (`S-1-3-4`, OWNER RIGHTS) and removes
+/// every other access entry, both explicit (`/reset`) and inherited.
 #[cfg(windows)]
 fn restrict_to_owner(path: &Path) -> Result<()> {
-    let output = icacls()
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", "*S-1-3-4:F"])
-        .output()
-        .context("cannot run icacls to restrict the key file")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "icacls could not restrict the key file: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    let steps: [&[&str]; 2] = [&["/reset"], &["/inheritance:r", "/grant:r", "*S-1-3-4:F"]];
+    for args in steps {
+        let output = icacls()
+            .arg(path)
+            .args(args)
+            .output()
+            .context("cannot run icacls to restrict the key file")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "icacls could not restrict the key file: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
     }
     Ok(())
 }
