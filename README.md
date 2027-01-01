@@ -11,6 +11,7 @@ NodeProof runs `nvidia-smi` and `dcgmi`, scores the results against a policy, an
 - **GPU inventory and identity.** Records GPU name, UUID, serial, PCI bus ID, VBIOS version, driver version and memory total.
 - **Evidence-based DCGM checks.** A DCGM pass counts only when the output is JSON, `dcgmi` exited 0, the required level ran, and every required test completed.
 - **Policy-based scoring.** Reports a verdict of Ready, Degraded, Risky, Failed or Unknown, with a per-category score breakdown.
+- **Signed runs.** Signs a run with Ed25519 and ML-DSA-65 (FIPS 204, post-quantum). Anyone with the signer's public key can check it offline.
 - **Inspectable reports.** Markdown and JSON output, redaction options, raw tool output hashes, policy pinning and run history.
 - **Cross-platform CI.** Native tests and release archives on Linux x64, Linux ARM64, macOS Intel and Windows, plus Unix conformance gates and cross-platform result comparison.
 
@@ -26,6 +27,7 @@ Version 0.1.0, pre-release. There are no binary releases yet. CI tests the CLI w
 | Policy-based scoring and verdicts | Available |
 | Markdown and JSON reports with redaction | Available |
 | Local run history and comparison | Available |
+| Signed runs and offline verification | Available |
 | ECC, retired-page, row-remap and XID checks | Not implemented |
 | Container GPU access check | Not implemented |
 | NCCL and multi-node checks | Not implemented |
@@ -50,6 +52,23 @@ cargo build --release
 
 On a machine without an NVIDIA GPU, `check node` returns `Failed` (exit code 3).
 
+## Signed runs
+
+Create a key pair once, then name the private key when you run a check:
+
+```sh
+nodeproof keys generate --out ./keys
+nodeproof check node --profile nvidia-inference --sign-key ./keys/nodeproof-signing.key
+```
+
+The signed run is saved as `<data_dir>/signed/<run-id>.json`. Give that file to the recipient, and give them `nodeproof-signing.pub.json` through a channel they already trust. The recipient checks it without a GPU or network access:
+
+```sh
+nodeproof report verify --envelope <run-id>.json --public-key nodeproof-signing.pub.json
+```
+
+The result is `VALID` only if both signatures are valid. Signed runs are not redacted. See the [reference](docs/reference.md#signed-runs) for the format, key handling and limits.
+
 ## Profiles
 
 | Profile | DCGM level | Telemetry window (`--duration`) |
@@ -61,6 +80,8 @@ On a machine without an NVIDIA GPU, `check node` returns `Failed` (exit code 3).
 Level 3 takes about 15–35 minutes. Without the evidence a profile requires, the verdict is `Unknown`.
 
 ## Exit codes
+
+`report verify` returns 0 for `VALID`, 3 for `INVALID` and 4 for `UNVERIFIABLE`. Other commands use this table:
 
 | Code | Meaning |
 |---|---|
@@ -80,11 +101,14 @@ Level 3 takes about 15–35 minutes. Without the evidence a profile requires, th
 | What the node and its GPUs are | `nvidia-smi` inventory and a node ID derived from the machine ID |
 | What the vendor tools returned | Raw output is kept in the run file and indexed by SHA-256; provenance records the tool paths and binary hashes |
 | Why a verdict was reached | Findings and the weighted category breakdown, scored with a pinned policy |
+| Who signed the run, and that it has not changed since | `report verify` with the signer's public key, for runs signed with `--sign-key` |
 | Whether the evidence is complete | Required categories must be measured; missing or skipped DCGM tests do not count as passes |
 
 ## Limitations
 
-- Reports are not digitally signed. They carry a SHA-256 hash and, optionally, a keyed hash that only holders of the shared secret can check. Stored runs are plain JSON files that anyone with write access can edit.
+- A signature proves which key signed a run and that the run has not changed since. It does not show that a neutral party checked the machine: the operator who runs the check also holds the key.
+- Signing is optional. Unsigned runs are plain JSON files that anyone with write access can edit. Markdown and JSON reports are not signed themselves; only the signed run file can be verified.
+- There is no key revocation, expiry or trusted timestamp. The signing code has not had an independent security audit.
 - ECC, container GPU access, NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
 - CI uses stand-in `nvidia-smi` and `dcgmi` tools. Real GPU hardware, drivers and DCGM installations must be validated on the target node.
 - Redaction covers serials, usernames and IPv4 addresses by default; GPU UUIDs, PCI bus IDs and hardware fingerprints are not redacted. See the [reference](docs/reference.md#security) for details.

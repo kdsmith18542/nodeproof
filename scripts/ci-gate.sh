@@ -7,6 +7,7 @@
 #   - policy pinning, legacy inventory fallback, skipped/error DCGM results
 #   - missing tools, dcgm/telemetry test commands
 #   - JSON and Markdown reports, score, run listing and comparison
+#   - signed runs: valid, tampered, one signature removed, wrong key, nonce
 #
 # Output:
 #   cases.json    platform-independent results used by the cross-verify job
@@ -191,6 +192,50 @@ inference_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], en
 
 cp "$work/out/plugins.json" "$out/plugins.json"
 
+# Signed runs. Keys and signatures differ on every run, so only the outcomes
+# are recorded.
+np() { (cd "$work/work" && PATH="$check_path" "$bin" --config "$work/nodeproof.yaml" --log-level error "$@"); }
+np keys generate --out "$work/keys" > "$work/out/keys.out" || fail "keys generate failed"
+np keys generate --out "$work/other-keys" > "$work/out/other_keys.out" || fail "keys generate failed"
+nonce=00112233445566778899aabbccddeeff
+run_check signed 0 --profile nvidia-inference --nonce "$nonce" --sign-key "$work/keys/nodeproof-signing.key"
+signed_path=$(sed -n 's/^signed_run: //p' "$work/out/signed.out")
+[ -f "$signed_path" ] || fail "check node did not write a signed run"
+python3 - "$signed_path" "$work/out" <<'PY'
+import json, pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+out = pathlib.Path(sys.argv[2])
+def write(name, edit):
+    doc = json.loads(text)
+    edit(doc)
+    (out / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
+write("signed_rewritten", lambda d: None)
+write("signed_tampered", lambda d: d["signed"]["payload"].update(score=42))
+write("signed_no_ml_dsa", lambda d: d["signatures"].pop("ml_dsa_65"))
+write("signed_no_ed25519", lambda d: d["signatures"].pop("ed25519"))
+PY
+
+verify_case() {
+  name=$1
+  want=$2
+  keys=$3
+  envelope=$4
+  shift 4
+  set +e
+  np report verify --envelope "$envelope" --public-key "$keys/nodeproof-signing.pub.json" --json "$@" \
+    > "$work/out/verify_$name.json"
+  got=$?
+  set -e
+  [ "$got" -eq "$want" ] || fail "verify case $name: expected exit $want, got $got"
+}
+verify_case valid 0 "$work/keys" "$signed_path" --expect-nonce "$nonce"
+verify_case rewritten 0 "$work/keys" "$work/out/signed_rewritten.json"
+verify_case tampered 3 "$work/keys" "$work/out/signed_tampered.json"
+verify_case wrong_key 3 "$work/other-keys" "$signed_path"
+verify_case wrong_nonce 3 "$work/keys" "$signed_path" --expect-nonce ffeeddccbbaa99887766554433221100
+verify_case no_ml_dsa 4 "$work/keys" "$work/out/signed_no_ml_dsa.json"
+verify_case no_ed25519 4 "$work/keys" "$work/out/signed_no_ed25519.json"
+
 python3 - "$work/out" "$out" "$platform" "$commit" <<'PY'
 import json, pathlib, sys
 src = pathlib.Path(sys.argv[1])
@@ -230,9 +275,18 @@ def summarise(name):
 case_names = [
     "inference", "commissioning", "commissioning_no_telemetry",
     "dcgm_skip", "dcgm_error", "dcgm_fail", "legacy_inventory",
-    "missing_dcgm", "no_gpu",
+    "missing_dcgm", "no_gpu", "signed",
 ]
 cases = {name: summarise(name) for name in case_names}
+
+def verification(name):
+    result = load(src / f"verify_{name}.json")
+    return {key: result[key] for key in ("status", "ed25519_valid", "ml_dsa_65_valid")}
+
+signing = {
+    name: verification(name)
+    for name in ("valid", "rewritten", "tampered", "wrong_key", "wrong_nonce", "no_ml_dsa", "no_ed25519")
+}
 
 # Extra checks that are not another run file.
 assert load(out / "report.json")["run"]["verdict"] == "ready"
@@ -242,7 +296,7 @@ assert "score_delta" in load(src / "compare.json")
 assert load(src / "test_dcgm.json")["diagnostic"]["verdict"] == "pass"
 assert load(src / "test_telemetry.json")["summary"]["available"] is True
 
-canonical = {"schema_version": "nodeproof-ci-gate/1", "cases": cases}
+canonical = {"schema_version": "nodeproof-ci-gate/2", "cases": cases, "signing": signing}
 (out / "cases.json").write_text(json.dumps(canonical, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 summary = dict(canonical)
 summary["platform"] = platform
@@ -255,8 +309,10 @@ summary["commands"] = {
     "score_latest": True,
     "test_dcgm": True,
     "test_telemetry": True,
+    "keys_generate": True,
+    "report_verify": True,
 }
 (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-echo "gate: PASS on $platform (verdicts, reports, diagnostics, telemetry and failure paths)"
+echo "gate: PASS on $platform (verdicts, reports, signing, diagnostics, telemetry and failure paths)"
