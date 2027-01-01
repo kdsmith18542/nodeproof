@@ -38,7 +38,7 @@ These limits are known and documented, so they aren't vulnerabilities by themsel
 - A signed run proves which key signed it and that it has not changed, not that the operator or machine was honest. Signing keys have [no revocation or expiry](docs/reference.md#keys).
 - Unsigned [stored runs are plain JSON](docs/reference.md#run-records) that anyone with write access can edit. The optional keyed hash is a shared-secret check, not a public-key signature.
 - Stored and signed runs are not redacted. The report-time redaction covers the fields listed in the [reference](docs/reference.md#security) and is not a guarantee that every secret is removed.
-- Missing GPU memory or fault evidence earns no points but [does not block a Ready verdict](docs/reference.md#gpu-memory-and-faults).
+- Under the inference and training profiles, missing GPU memory or fault evidence earns no points but [does not block a Ready verdict](docs/reference.md#missing-evidence). The commissioning profile requires it.
 - Container access, NCCL and other unimplemented checks are left out of the score rather than guessed.
 - CI uses stand-in NVIDIA tools, not physical GPUs, drivers or DCGM installations.
 - NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` from `PATH` unless configured otherwise; a compromised tool or `PATH` is outside NodeProof's boundary.

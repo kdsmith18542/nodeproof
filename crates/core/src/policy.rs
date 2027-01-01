@@ -118,7 +118,7 @@ impl Default for WarningThresholds {
 
 /// Version tag recorded when no policy file is given. Bump it whenever the
 /// built-in thresholds or rules change, so old and new reports stay distinct.
-pub const BUILT_IN_POLICY_VERSION: &str = "nodeproof-builtin-policy/v2";
+pub const BUILT_IN_POLICY_VERSION: &str = "nodeproof-builtin-policy/v3";
 
 const POLICY_HASH_DOMAIN: &str = "nodeproof/policy/v1";
 
@@ -147,8 +147,13 @@ pub struct PolicyRecord {
     pub policy: Policy,
     /// Category weights (percent) used by the scoring profile.
     pub weights: BTreeMap<String, u32>,
-    /// SHA-256 over the resolved policy and weights (compact JSON, struct
-    /// field order, weights sorted by name).
+    /// Whether the profile needed complete GPU memory and fault checks. Left
+    /// out when false, as in every run recorded before the rule existed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu_health_required: bool,
+    /// SHA-256 over the resolved policy, the weights and, when true,
+    /// `gpu_health_required` (compact JSON, struct field order, weights
+    /// sorted by name).
     pub policy_sha256: String,
 }
 
@@ -241,18 +246,25 @@ pub fn load_policy(
     })
 }
 
-/// Pin a loaded policy and the profile weights into a record for the run.
-pub fn pin_policy(loaded: &LoadedPolicy, weights: BTreeMap<String, u32>) -> PolicyRecord {
+/// Pin a loaded policy and the profile's own rules into a record for the run.
+pub fn pin_policy(
+    loaded: &LoadedPolicy,
+    weights: BTreeMap<String, u32>,
+    gpu_health_required: bool,
+) -> PolicyRecord {
     #[derive(Serialize)]
     struct Hashed<'a> {
         domain: &'static str,
         policy: &'a Policy,
         weights: &'a BTreeMap<String, u32>,
+        #[serde(skip_serializing_if = "is_false")]
+        gpu_health_required: bool,
     }
     let bytes = serde_json::to_vec(&Hashed {
         domain: POLICY_HASH_DOMAIN,
         policy: &loaded.policy,
         weights: &weights,
+        gpu_health_required,
     })
     .expect("policy serializes to JSON");
     let mut hasher = Sha256::new();
@@ -269,6 +281,7 @@ pub fn pin_policy(loaded: &LoadedPolicy, weights: BTreeMap<String, u32>) -> Poli
         file_sha256: loaded.file_sha256.clone(),
         policy: loaded.policy.clone(),
         weights,
+        gpu_health_required,
         policy_sha256: format!("{:x}", hasher.finalize()),
     }
 }
@@ -317,6 +330,10 @@ fn default_evidence_max_age() -> u32 {
     60
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn default_true() -> bool {
     true
 }
@@ -350,7 +367,7 @@ mod tests {
         let loaded = load_policy(&Config::default(), "commissioning", None).unwrap();
         assert_eq!(loaded.source, "built-in");
         assert!(loaded.path.is_none());
-        let record = pin_policy(&loaded, weights());
+        let record = pin_policy(&loaded, weights(), false);
         assert!(
             record
                 .source
@@ -379,10 +396,12 @@ mod tests {
         let built_in = pin_policy(
             &load_policy(&Config::default(), "commissioning", None).unwrap(),
             weights(),
+            false,
         );
         let lenient = pin_policy(
             &load_policy(&Config::default(), "commissioning", Some(&path)).unwrap(),
             weights(),
+            false,
         );
         assert_ne!(built_in.policy_sha256, lenient.policy_sha256);
 
@@ -391,14 +410,32 @@ mod tests {
         let reweighted = pin_policy(
             &load_policy(&Config::default(), "commissioning", None).unwrap(),
             other_weights,
+            false,
         );
         assert_ne!(built_in.policy_sha256, reweighted.policy_sha256);
 
         let again = pin_policy(
             &load_policy(&Config::default(), "commissioning", None).unwrap(),
             weights(),
+            false,
         );
         assert_eq!(built_in.policy_sha256, again.policy_sha256);
+    }
+
+    #[test]
+    fn requiring_gpu_health_changes_the_record_only_when_on() {
+        let loaded = load_policy(&Config::default(), "commissioning", None).unwrap();
+        let off = pin_policy(&loaded, weights(), false);
+        let on = pin_policy(&loaded, weights(), true);
+        assert_ne!(off.policy_sha256, on.policy_sha256);
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["gpu_health_required"],
+            true
+        );
+        let old = serde_json::to_string(&off).unwrap();
+        assert!(!old.contains("gpu_health_required"));
+        let parsed: super::PolicyRecord = serde_json::from_str(&old).unwrap();
+        assert_eq!(parsed, off);
     }
 
     #[test]

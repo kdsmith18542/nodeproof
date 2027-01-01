@@ -294,7 +294,11 @@ fn run() -> Result<()> {
                 run.nonce = nonce;
                 let loaded_policy = load_policy(&config, &profile, policy_arg.as_deref())?;
                 let profile_weights = weights_for_profile(&profile);
-                let policy_record = pin_policy(&loaded_policy, profile_weights.as_map());
+                let policy_record = pin_policy(
+                    &loaded_policy,
+                    profile_weights.as_map(),
+                    requirements_for_profile(&profile).gpu_health,
+                );
                 let policy = loaded_policy.policy;
                 if let Some(path) = &policy_record.path {
                     run.evidence.push(EvidenceItem::new(
@@ -453,7 +457,7 @@ fn run() -> Result<()> {
                 let mut driver_score: Option<u32> = None;
                 let mut dcgm_score: Option<u32> = None;
                 let mut memory_score: Option<u32> = None;
-                let mut memory_detail = String::new();
+                let mut memory_gaps = String::new();
                 let mut collectors_ran = false;
 
                 if !config.plugins.nvidia.enabled {
@@ -753,9 +757,18 @@ fn run() -> Result<()> {
                 // errors they bring out are counted.
                 if let Some(inventory) = inventory_seen.as_ref().filter(|inv| inv.available) {
                     let gpu_health = collect_gpu_health(inventory, &mut run);
-                    let assessment = health::assess(&gpu_health, &policy.hard_fail);
+                    let mut assessment = health::assess(&gpu_health, &policy.hard_fail);
+                    if requirements.gpu_health {
+                        for finding in &mut assessment.findings {
+                            if finding.id == "memory-ecc-unsupported" {
+                                finding.remediation = Some(format!(
+                                    "Profile {profile} requires ECC, so a node with this GPU cannot be Ready under it."
+                                ));
+                            }
+                        }
+                    }
                     memory_score = assessment.score;
-                    memory_detail = assessment.detail;
+                    memory_gaps = assessment.gaps;
                     hard_fail |= assessment.hard_fail;
                     run.findings.extend(assessment.findings);
                     run.gpu_health = Some(gpu_health);
@@ -836,6 +849,7 @@ fn run() -> Result<()> {
                             score: inventory_score,
                             required: true,
                             detail: String::new(),
+                            gaps: String::new(),
                         },
                         CategoryInput {
                             name: "Driver/runtime compatibility",
@@ -843,6 +857,7 @@ fn run() -> Result<()> {
                             score: driver_score,
                             required: true,
                             detail: String::new(),
+                            gaps: String::new(),
                         },
                         CategoryInput {
                             name: "DCGM health/diagnostics",
@@ -850,6 +865,7 @@ fn run() -> Result<()> {
                             score: dcgm_score,
                             required: true,
                             detail: format!("needs dcgmi diag level {}", requirements.dcgm_level),
+                            gaps: String::new(),
                         },
                         CategoryInput {
                             name: "Thermal stability",
@@ -857,6 +873,7 @@ fn run() -> Result<()> {
                             score: thermal_score,
                             required: requirements.telemetry,
                             detail: String::new(),
+                            gaps: String::new(),
                         },
                         CategoryInput {
                             name: "Power stability",
@@ -864,13 +881,15 @@ fn run() -> Result<()> {
                             score: power_score,
                             required: requirements.telemetry,
                             detail: String::new(),
+                            gaps: String::new(),
                         },
                         CategoryInput {
                             name: MEMORY_CATEGORY,
                             weight: profile_weights.memory,
                             score: memory_score,
-                            required: false,
-                            detail: memory_detail,
+                            required: requirements.gpu_health,
+                            detail: String::new(),
+                            gaps: memory_gaps,
                         },
                         CategoryInput {
                             name: "Container/workload access",
@@ -878,6 +897,7 @@ fn run() -> Result<()> {
                             score: None,
                             required: false,
                             detail: String::new(),
+                            gaps: String::new(),
                         },
                     ],
                     profile_weights.evidence,

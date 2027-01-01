@@ -552,7 +552,7 @@ fn an_unreadable_fault_log_is_reported_and_adds_no_points() {
         &["--profile", "nvidia-inference"],
         &[("FAKE_LOG", "denied")],
     );
-    // Not a required category, so the exit code is not "permission denied".
+    // Inference does not require this category.
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     assert!(stdout(&output).contains("no points): the GPU fault log could not be read"));
     let run = saved_run(&output);
@@ -582,6 +582,135 @@ fn a_pending_repair_counts_when_the_fault_log_is_unreadable() {
     assert!(stdout(&output).contains(note), "{}", stdout(&output));
     let report = stdout(&sandbox.nodeproof(&["report", "generate"], &[]));
     assert!(report.contains(note), "{report}");
+}
+
+const COMMISSIONING: [&str; 4] = ["--profile", "commissioning", "--duration", "1s"];
+const TRAINING: [&str; 4] = ["--profile", "training", "--duration", "1s"];
+const NO_ECC: (&str, &str) = ("FAKE_ECC", "0, [N/A], [N/A], [N/A], [N/A], [N/A]");
+const REPAIR_PENDING: (&str, &str) = ("FAKE_REMAPPED", "0, 0, 1, Yes, No");
+const LOG_DENIED: (&str, &str) = ("FAKE_LOG", "denied");
+
+fn finding<'a>(run: &'a Value, id: &str) -> &'a Value {
+    run["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == id)
+        .unwrap_or_else(|| panic!("no finding {id}"))
+}
+
+/// Commissioning needs these checks complete. Each kind of missing evidence
+/// gives Unknown and says what was missing; training still gives Ready.
+#[test]
+fn commissioning_is_unknown_when_memory_or_fault_evidence_is_missing() {
+    let sandbox = Sandbox::new("health-required");
+    for (env, gap) in [
+        (NO_ECC, "no ECC support on GPU 0"),
+        (
+            ("FAKE_ECC", "0, Disabled, [N/A], [N/A], [N/A], [N/A]"),
+            "ECC is off on GPU 0",
+        ),
+        (
+            ("FAKE_ECC", "0, Enabled, 0, [Unknown Error], 0, 0"),
+            "memory error state could not be read on GPU 0",
+        ),
+        (("FAKE_LOG", "partial"), "boot"),
+        (LOG_DENIED, "the GPU fault log could not be read"),
+    ] {
+        let output = sandbox.check(&COMMISSIONING, &[env]);
+        assert_eq!(output.status.code(), Some(4), "{gap}: {}", stdout(&output));
+        let run = saved_run(&output);
+        assert_eq!(run["verdict"], "unknown", "{gap}");
+        assert!(run["score"].is_null(), "{gap}");
+        let detail = finding(&run, "insufficient-evidence")["detail"]
+            .as_str()
+            .unwrap();
+        assert!(
+            detail.contains("Memory/ECC/error indicators (") && detail.contains(gap),
+            "{detail}"
+        );
+        // Five of the six required categories were measured.
+        assert_eq!(
+            category(&run, "Evidence completeness/freshness")["category_score"],
+            83
+        );
+
+        let output = sandbox.check(&TRAINING, &[env]);
+        assert_eq!(output.status.code(), Some(0), "{gap}: {}", stdout(&output));
+    }
+
+    let run = saved_run(&sandbox.check(&COMMISSIONING, &[NO_ECC]));
+    let advice = &finding(&run, "memory-ecc-unsupported")["remediation"];
+    assert!(advice.as_str().unwrap().contains("requires ECC"));
+    let run = saved_run(&sandbox.check(&TRAINING, &[NO_ECC]));
+    assert!(finding(&run, "memory-ecc-unsupported")["remediation"].is_null());
+}
+
+/// A problem gives the category a score, which must not stand in for the
+/// evidence that is still missing.
+#[test]
+fn a_problem_does_not_hide_missing_evidence_in_commissioning() {
+    let sandbox = Sandbox::new("health-required-problem");
+    let fault = ("FAKE_XID", "79, pid=1, GPU has fallen off the bus.");
+
+    // With everything read, the pending repair only lowers the score.
+    let output = sandbox.check(&COMMISSIONING, &[REPAIR_PENDING]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+
+    let output = sandbox.check(&COMMISSIONING, &[REPAIR_PENDING, LOG_DENIED]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    let run = saved_run(&output);
+    let memory = category(&run, "Memory/ECC/error indicators");
+    assert_eq!(memory["category_score"], 75);
+    assert_eq!(memory["required"], true);
+
+    // A hard failure stays Failed whatever else is missing.
+    let output = sandbox.check(&COMMISSIONING, &[fault, NO_ECC]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+
+    // With its rule off, the same fault cannot turn Unknown into a verdict.
+    let policy = sandbox.root.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "profile: commissioning\nscore_thresholds:\n  ready: 50\nhard_fail:\n  critical_xid: false\nwarnings: {}\n",
+    )
+    .unwrap();
+    let mut args = COMMISSIONING.to_vec();
+    args.extend(["--policy", policy.to_str().unwrap()]);
+    let output = sandbox.check(&args, &[fault, NO_ECC]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+}
+
+#[test]
+fn commissioning_without_gpu_checks_names_every_missing_category() {
+    let sandbox = Sandbox::new("health-required-disabled");
+    let config = sandbox.root.join("nodeproof.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}plugins:\n  nvidia:\n    enabled: false\n"),
+    )
+    .unwrap();
+    let output = sandbox.check(&["--profile", "commissioning"], &[]);
+    assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert!(
+        finding(&run, "insufficient-evidence")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Memory/ECC/error indicators")
+    );
+}
+
+#[test]
+fn only_commissioning_records_the_gpu_health_requirement() {
+    let sandbox = Sandbox::new("health-required-record");
+    let run = saved_run(&sandbox.check(&["--profile", "commissioning"], &[]));
+    assert_eq!(run["policy"]["gpu_health_required"], true);
+    for profile in ["training", "nvidia-inference"] {
+        let run = saved_run(&sandbox.check(&["--profile", profile], &[]));
+        assert!(run["policy"].get("gpu_health_required").is_none());
+    }
 }
 
 fn line_value(output: &Output, key: &str) -> String {

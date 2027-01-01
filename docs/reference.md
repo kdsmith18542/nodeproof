@@ -113,7 +113,8 @@ The verdict is decided in this order:
    built-in thresholds are 90, 75 and 60.
 
 Every profile requires GPU inventory, driver and DCGM evidence. Training and commissioning also
-require a telemetry window. An unrecognized profile name is scored as inference.
+require a telemetry window, and commissioning requires complete
+[GPU memory and fault checks](#gpu-memory-and-faults). An unrecognized profile name is scored as inference.
 
 A DCGM pass counts only if `dcgmi` printed JSON, exited with status 0, ran at the required level
 or higher, and completed every test that level requires. A failed test always counts.
@@ -154,8 +155,16 @@ boot. Otherwise the category is left out of the score, and the report says why:
 | `gpu-fault-log-unreadable` | The kernel log could not be read, or has no NVIDIA driver messages |
 
 Problems count even when other evidence is missing, and the report lists what is missing next to the
-score. This category is not required by any profile,
-so missing evidence does not block a Ready verdict.
+score.
+
+Under inference and training, missing evidence does not block a Ready verdict. Commissioning requires
+this category, so any finding in the table gives Unknown (exit code 4) unless a hard-fail rule gives
+Failed. This also applies when a problem gave the category a score. The `insufficient-evidence`
+finding names what was missing. As a result, under commissioning:
+
+- GPUs without ECC, or with ECC turned off, cannot be Ready.
+- The user running the check needs access to the [kernel log](#kernel-log), and the log must reach
+  back to boot.
 
 Turing and earlier GPUs retire pages; Ampere and later remap rows. Drivers that do not report the
 SRAM threshold or recovery action are noted as such, and the other checks still count. Counts since
@@ -199,7 +208,8 @@ Each `check node` run is saved as `<data_dir>/runs/<run-id>.json` and records:
   that file cannot be read
 - each GPU's UUID, serial, PCI bus ID and VBIOS version, and a hardware fingerprint computed from
   the node ID and GPU UUIDs
-- the policy and weights used, with their SHA-256
+- the policy and weights used, and whether GPU memory and fault checks were required, with their
+  SHA-256
 - NodeProof, driver, CUDA and tool versions, and the SHA-256 of each binary
 - each GPU's memory error and repair state, and the Xid faults logged since boot
 - findings, evidence items with capture times, and raw tool output with its SHA-256

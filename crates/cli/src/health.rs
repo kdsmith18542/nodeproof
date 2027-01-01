@@ -27,8 +27,8 @@ pub struct HealthAssessment {
     pub score: Option<u32>,
     pub hard_fail: bool,
     pub findings: Vec<Finding>,
-    /// What is missing, for the score breakdown; empty when nothing is.
-    pub detail: String,
+    /// What could not be read; empty when nothing is missing.
+    pub gaps: String,
 }
 
 struct Builder {
@@ -92,7 +92,7 @@ pub fn assess(health: &GpuHealthRecord, rules: &HardFailRules) -> HealthAssessme
         score,
         hard_fail: b.hard_fail,
         findings: b.findings,
-        detail: b.gaps.join("; "),
+        gaps: b.gaps.join("; "),
     }
 }
 
@@ -615,7 +615,7 @@ mod tests {
             let a = run(vec![healthy(0), gpu], log);
             assert_eq!((a.score, a.hard_fail), (None, false), "{id}");
             assert!(ids(&a).contains(&id), "{id} not in {:?}", ids(&a));
-            assert!(!a.detail.is_empty());
+            assert!(!a.gaps.is_empty());
         }
     }
 
@@ -700,7 +700,7 @@ mod tests {
             ] {
                 assert_eq!((a.score, a.hard_fail), (Some(75), false), "{gap}");
                 assert!(ids(&a).contains(&gap), "{gap} not in {:?}", ids(&a));
-                assert!(!a.detail.is_empty(), "{gap}");
+                assert!(!a.gaps.is_empty(), "{gap}");
             }
         }
     }

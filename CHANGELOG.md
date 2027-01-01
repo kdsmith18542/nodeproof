@@ -14,7 +14,7 @@ cargo build --release --locked
 
 - NVIDIA node inventory and identity: GPU name, UUID, serial, PCI bus ID, VBIOS version, driver version and memory total, plus a stable node ID and hardware fingerprint.
 - DCGM diagnostics levels 1–4, with a pass counted only for JSON output, exit status 0, the required level and every required test completed.
-- GPU memory and fault checks: ECC error counts, retired pages, remapped rows, the driver's recovery action, and Xid faults since boot from the kernel log. Four hard-fail rules cover them: `gpu_memory_failure`, `uncorrected_memory_errors`, `gpu_recovery_required` and `critical_xid`.
+- GPU memory and fault checks: ECC error counts, retired pages, remapped rows, the driver's recovery action, and Xid faults since boot from the kernel log. Four hard-fail rules cover them: `gpu_memory_failure`, `uncorrected_memory_errors`, `gpu_recovery_required` and `critical_xid`. The `nvidia-commissioning` profile requires these checks to be complete.
 - Telemetry windows for temperature, power and utilization sampling.
 - Policy-based scoring for `nvidia-inference`, `nvidia-training` and `nvidia-commissioning`, with pinned policies, hard-fail rules and weighted category breakdowns.
 - Signed runs: `keys generate`, `check node --sign-key` and offline `report verify`. Runs are signed with Ed25519 and ML-DSA-65, and verification requires both signatures.
