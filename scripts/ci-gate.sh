@@ -228,14 +228,16 @@ check_path="$work/empty-bin"
 run_check no_gpu 3 --profile nvidia-inference
 check_path="$work/bin:$saved_path"
 
-# GPU memory errors and faults. Only a problem changes the verdict; missing
-# evidence leaves the category out of the score.
+# GPU memory errors and faults. Under inference only a problem changes the
+# verdict; commissioning also needs every check to be complete.
+health_profile="--profile nvidia-inference"
 health_case() {
   name=$1
   want=$2
   shift 2
   for setting in "$@"; do export "${setting?}"; done
-  run_check "$name" "$want" --profile nvidia-inference
+  # shellcheck disable=SC2086 # the profile arguments are separate words
+  run_check "$name" "$want" $health_profile
   for setting in "$@"; do unset "${setting%%=*}"; done
 }
 health_case older_driver 0 "FAKE_SMI_OLD_FIELDS=1"
@@ -253,6 +255,17 @@ health_case xid_application 0 "FAKE_XID=31, pid=1234, name=secret-job, Ch 000000
 health_case fault_log_partial 0 "FAKE_LOG=partial"
 health_case fault_log_denied 0 "FAKE_LOG=denied"
 health_case remap_pending_log_denied 0 "FAKE_REMAPPED=0, 0, 1, Yes, No" "FAKE_LOG=denied"
+health_profile="--profile training --duration 1s"
+health_case training_log_denied 0 "FAKE_LOG=denied"
+health_profile="--profile commissioning --duration 1s"
+health_case commissioning_ecc_unsupported 4 "FAKE_ECC=0, [N/A], [N/A], [N/A], [N/A], [N/A]" "FAKE_REMAPPED=0, [N/A], [N/A], [N/A], [N/A]"
+health_case commissioning_ecc_disabled 4 "FAKE_ECC=0, Disabled, [N/A], [N/A], [N/A], [N/A]"
+health_case commissioning_ecc_unreadable 4 "FAKE_ECC=0, [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error]"
+health_case commissioning_log_partial 4 "FAKE_LOG=partial"
+health_case commissioning_log_denied 4 "FAKE_LOG=denied"
+health_case commissioning_remap_pending 0 "FAKE_REMAPPED=0, 0, 1, Yes, No"
+health_case commissioning_remap_pending_log_denied 4 "FAKE_REMAPPED=0, 0, 1, Yes, No" "FAKE_LOG=denied"
+health_case commissioning_remap_failed_log_denied 3 "FAKE_REMAPPED=0, 0, 8, No, Yes" "FAKE_LOG=denied"
 if grep -l -e secret-job -e unrelated-kernel-line "$work"/out/*.run.json; then
   fail "a run kept kernel log text that is not about GPU faults"
 fi
@@ -365,6 +378,10 @@ case_names = [
     "remap_pending", "remap_failed", "retired_pages_limit", "recovery_required",
     "xid_critical", "xid_warning", "xid_application",
     "fault_log_partial", "fault_log_denied", "remap_pending_log_denied",
+    "training_log_denied",
+    "commissioning_ecc_unsupported", "commissioning_ecc_disabled", "commissioning_ecc_unreadable",
+    "commissioning_log_partial", "commissioning_log_denied", "commissioning_remap_pending",
+    "commissioning_remap_pending_log_denied", "commissioning_remap_failed_log_denied",
 ]
 cases = {name: summarise(name) for name in case_names}
 

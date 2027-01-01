@@ -42,6 +42,7 @@ It needs Bash and Python 3 on Linux or macOS. It checks:
 - skipped and error DCGM results, failed DCGM diagnostics and legacy inventory fallback
 - missing DCGM and missing GPU paths
 - GPU memory errors and faults: healthy, failing, pending repair, no ECC, ECC off, unreadable, older drivers, and a partial or unreadable kernel log
+- commissioning with missing GPU memory or fault evidence, alone and together with a problem
 - `test nvidia dcgm`, `telemetry-window`, `plugins`, `config` and `scan node`
 - JSON and Markdown reports, `score latest`, `runs list` and `runs compare`
 - `keys generate`, signed runs and `report verify`, including tampered runs, a missing signature, the wrong key and the wrong nonce

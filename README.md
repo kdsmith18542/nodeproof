@@ -72,13 +72,15 @@ The result is `VALID` only if both signatures are valid. Signed runs are not red
 
 ## Profiles
 
-| Profile | DCGM level | Telemetry window (`--duration`) |
-|---|---|---|
-| `nvidia-inference` (default) | 2 | Optional |
-| `nvidia-training` | 3 | Required |
-| `nvidia-commissioning` | 3 | Required |
+| Profile | DCGM level | Telemetry window (`--duration`) | GPU memory and fault checks |
+|---|---|---|---|
+| `nvidia-inference` (default) | 2 | Optional | Optional |
+| `nvidia-training` | 3 | Required | Optional |
+| `nvidia-commissioning` | 3 | Required | Required |
 
 Level 3 takes about 15–35 minutes. Without the evidence a profile requires, the verdict is `Unknown`.
+
+Commissioning can return `Ready` only if every GPU has ECC turned on and the kernel log can be read back to boot. Nodes with GPUs that lack ECC cannot be `Ready` under this profile.
 
 ## Exit codes
 
@@ -111,7 +113,7 @@ Level 3 takes about 15–35 minutes. Without the evidence a profile requires, th
 - A signature proves which key signed a run and that the run has not changed since. It does not show that a neutral party checked the machine: the operator who runs the check also holds the key.
 - Signing is optional. Unsigned runs are plain JSON files that anyone with write access can edit. Markdown and JSON reports are not signed themselves; only the signed run file can be verified.
 - There is no key revocation, expiry or trusted timestamp. The signing code has not had an independent security audit.
-- Memory errors can be detected only on GPUs with ECC turned on. GPUs without ECC, with ECC off or with unreadable counters, and kernel logs that do not reach back to boot, are reported as such and get no points. They do not block a Ready verdict.
+- Memory errors can be detected only on GPUs with ECC turned on. GPUs without ECC, with ECC off or with unreadable counters, and kernel logs that do not reach back to boot, are reported as such and get no points. They block a Ready verdict only under `nvidia-commissioning`.
 - Faults from before the last boot are not checked, and NVSwitch faults (SXid) are not read. On Windows, GPU faults are not read.
 - Container GPU access, NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
 - CI uses stand-in `nvidia-smi`, `dcgmi` and kernel log tools. Real GPU hardware, drivers and DCGM installations must be validated on the target node.
