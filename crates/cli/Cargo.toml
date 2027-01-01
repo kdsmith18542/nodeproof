@@ -17,3 +17,4 @@ tracing-subscriber.workspace = true
 nodeproof-core = { path = "../core" }
 nodeproof-nvidia = { path = "../nvidia" }
 nodeproof-report = { path = "../report" }
+nodeproof-sign = { path = "../sign" }

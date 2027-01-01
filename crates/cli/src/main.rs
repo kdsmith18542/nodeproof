@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use humantime::{format_rfc3339_seconds, parse_duration, parse_rfc3339};
+use humantime::{parse_duration, parse_rfc3339};
 use nodeproof_core::{
     ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuIdentity, NodeCheckRun, RawEvidence,
     ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs, hardware_fingerprint,
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod scoring;
+mod signing;
 
 use scoring::{CategoryInput, decide, requirements_for_profile};
 
@@ -81,10 +82,25 @@ enum Commands {
         #[command(subcommand)]
         target: RunsCommands,
     },
+    /// Hybrid Ed25519 + ML-DSA-65 signing keys.
+    Keys {
+        #[command(subcommand)]
+        target: KeysCommands,
+    },
     Plugins,
     Config,
     Server,
     Agent,
+}
+
+#[derive(Debug, Subcommand)]
+enum KeysCommands {
+    /// Create a signing key pair: `nodeproof-signing.key` (secret, readable
+    /// only by its owner) and `nodeproof-signing.pub.json` (for verifiers).
+    Generate {
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -116,6 +132,11 @@ enum CheckCommands {
         /// A run below the profile's level does not count as evidence.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
         dcgm_level: Option<u8>,
+        /// Signing key file from `nodeproof keys generate`. The finished run
+        /// is signed with Ed25519 + ML-DSA-65 and stored under
+        /// `<data_dir>/signed/<run_id>.json`.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
     },
 }
 
@@ -152,8 +173,28 @@ enum ReportCommands {
         out: Option<PathBuf>,
         #[arg(long, value_enum, value_delimiter = ',')]
         redact: Vec<RedactTarget>,
+        /// Name of an environment variable holding a shared secret. Adds a
+        /// keyed hash, SHA-256(secret || run), which only holders of the
+        /// secret can check. It is not a signature; use `check node
+        /// --sign-key` and `report verify` for that.
         #[arg(long)]
         signing_key_env: Option<String>,
+    },
+    /// Check a signed run offline with the signer's public key. Exits 0 for
+    /// VALID, 3 for INVALID and 4 for UNVERIFIABLE.
+    Verify {
+        /// Signed run (`<data_dir>/signed/<run_id>.json`).
+        #[arg(long)]
+        envelope: PathBuf,
+        /// The signer's `nodeproof-signing.pub.json`, obtained from the signer
+        /// out of band. The copy inside the envelope is never trusted alone.
+        #[arg(long)]
+        public_key: PathBuf,
+        /// Nonce you gave the operator for this run; the run must carry it.
+        #[arg(long)]
+        expect_nonce: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -224,7 +265,20 @@ fn run() -> Result<()> {
                 policy: policy_arg,
                 nonce,
                 dcgm_level,
+                sign_key,
             } => {
+                // Load the key before the long checks so a bad key fails fast.
+                let signing_key = sign_key
+                    .as_deref()
+                    .map(signing::load_signing_key)
+                    .transpose()?;
+                match &signing_key {
+                    Some(key) => signing::preflight(&config, key, &now_timestamp())?,
+                    None if config.reports.sign => anyhow::bail!(
+                        "reports.sign is true, so `check node` needs --sign-key <FILE>"
+                    ),
+                    None => {}
+                }
                 let nonce = nonce
                     .as_deref()
                     .map(normalize_nonce)
@@ -893,6 +947,15 @@ fn run() -> Result<()> {
                     }
                 }
                 println!("saved_run: {}", run_path.display());
+                if let Some(key) = &signing_key {
+                    let (path, envelope) =
+                        signing::sign_and_store_run(&config, key, &run, &now_timestamp())?;
+                    println!("signed_run: {}", path.display());
+                    println!("receipt_id: {}", envelope.signed_sha256);
+                    println!("key_fingerprint: {}", key.public_key().fingerprint);
+                } else {
+                    println!("signed_run: none");
+                }
 
                 if permission_denied {
                     std::process::exit(7);
@@ -1070,25 +1133,43 @@ fn run() -> Result<()> {
                 let selector = run.unwrap_or_else(|| "latest".to_string());
                 let run = load_run_with_previous_support(&config, &selector)?
                     .with_context(|| format!("run not found for selector `{selector}`"))?;
+                // A signed run is rendered from what was signed, not from the
+                // editable copy in the run store.
+                let signed = signing::load_signed_run(&config, &run.id)?;
+                let run = match &signed {
+                    Some((_, _, signed_run)) => signed_run.clone(),
+                    None => run,
+                };
                 let redaction = build_redaction_plan(&config, &redact);
+                let redacted = !redaction.enabled_targets().is_empty();
                 let run = apply_redaction(run, &redaction);
                 let report_body = serde_json::to_vec(&run)?;
                 let report_hash = sha256_hex(&report_body);
-                let report_signature =
-                    compute_report_signature(signing_key_env.as_deref(), &report_body)?;
+                let keyed_hash_tag =
+                    compute_keyed_hash_tag(signing_key_env.as_deref(), &report_body)?;
+                let signed_info = signed.as_ref().map(|(path, envelope, _)| {
+                    json!({
+                        "signed_run": file_name(path),
+                        "receipt_id": envelope.signed_sha256,
+                        "key_fingerprint": envelope.signed.get("key_fingerprint"),
+                        "suite": envelope.signed.get("suite"),
+                        "covers_this_report": !redacted,
+                    })
+                });
 
                 match format.as_str() {
                     "json" => {
                         let payload = serde_json::to_string_pretty(&json!({
                             "schema_version": "nodeproof-report/v0.1",
-                            "generated_at": format_rfc3339_seconds(std::time::SystemTime::now()).to_string(),
+                            "generated_at": now_timestamp(),
                             "format": "json",
                             "run_id": run.id,
                             "profile": run.profile,
                             "verdict": format!("{:?}", run.verdict),
                             "report_hash_sha256": report_hash,
-                            "report_signature": report_signature,
-                            "signing_key_env": signing_key_env,
+                            "signature": signed_info,
+                            "keyed_hash_tag": keyed_hash_tag,
+                            "keyed_hash_key_env": signing_key_env,
                             "redaction": redaction.enabled_targets(),
                             "run": run
                         }))?;
@@ -1101,7 +1182,7 @@ fn run() -> Result<()> {
                     }
                     "markdown" => {
                         let md = format!(
-                            "{}\n## Redaction\n- enabled: {}\n\n## 13. Hashes and Signatures\n- report_sha256: {}\n- signature: {}\n",
+                            "{}\n## Redaction\n- enabled: {}\n\n## 13. Hashes and Signatures\n- report_sha256: {} (hash of this report's run data, not a signature)\n{}- keyed_hash_tag: {}\n",
                             render_run_markdown(&run),
                             if redaction.enabled_targets().is_empty() {
                                 "none".to_string()
@@ -1109,7 +1190,15 @@ fn run() -> Result<()> {
                                 redaction.enabled_targets().join(", ")
                             },
                             report_hash,
-                            report_signature.unwrap_or_else(|| "not-signed".to_string())
+                            markdown_signature_lines(
+                                signed.as_ref().map(|(p, e, _)| (p, e)),
+                                redacted
+                            ),
+                            keyed_hash_tag
+                                .map(|tag| format!(
+                                    "{tag} (shared-secret keyed hash, not a signature)"
+                                ))
+                                .unwrap_or_else(|| "none".to_string())
                         );
                         if let Some(out) = out {
                             std::fs::write(&out, md)?;
@@ -1122,6 +1211,71 @@ fn run() -> Result<()> {
                         anyhow::bail!("unsupported report format: {other}");
                     }
                 }
+            }
+            ReportCommands::Verify {
+                envelope,
+                public_key,
+                expect_nonce,
+                json: as_json,
+            } => {
+                let expect_nonce = expect_nonce
+                    .as_deref()
+                    .map(normalize_nonce)
+                    .transpose()
+                    .map_err(|err| anyhow::anyhow!("invalid --expect-nonce: {err}"))?;
+                let outcome =
+                    signing::verify_files(&envelope, &public_key, expect_nonce.as_deref());
+                let v = &outcome.verification;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&signing::verify_json(&outcome))?
+                    );
+                } else {
+                    let status = serde_json::to_value(v.status)?;
+                    print_field("status", status.as_str().unwrap_or("UNVERIFIABLE"));
+                    for reason in &v.reasons {
+                        print_field("reason", reason);
+                    }
+                    for (key, value) in [
+                        ("receipt_id", &v.signed_sha256),
+                        ("key_fingerprint", &v.key_fingerprint),
+                        ("signed_at", &v.signed_at),
+                    ] {
+                        if let Some(value) = value {
+                            print_field(key, value);
+                        }
+                    }
+                    for (key, valid) in [
+                        ("ed25519", v.ed25519_valid),
+                        ("ml_dsa_65", v.ml_dsa_65_valid),
+                    ] {
+                        print_field(key, if valid { "valid" } else { "not valid" });
+                    }
+                    if let Some(run) = &outcome.run {
+                        print_field("run_id", &run.id);
+                        print_field("node_id", &run.node.id);
+                        print_field("profile", &run.profile);
+                        print_field("verdict", &format!("{:?}", run.verdict));
+                        let score = run.score.map(|s| s.to_string());
+                        print_field("score", score.as_deref().unwrap_or("n/a"));
+                        if let Some(nonce) = &run.nonce {
+                            print_field("nonce", nonce);
+                        }
+                    }
+                }
+                std::process::exit(signing::status_exit_code(v.status));
+            }
+        },
+        Commands::Keys { target } => match target {
+            KeysCommands::Generate { out } => {
+                let (secret, public, fingerprint) = signing::generate_keys(&out)?;
+                println!(
+                    "signing_key: {} (secret; keep it on the signing host)",
+                    secret.display()
+                );
+                println!("public_key: {} (give this to verifiers)", public.display());
+                println!("key_fingerprint: {fingerprint}");
             }
         },
         Commands::Score { target } => match target {
@@ -1577,7 +1731,67 @@ fn sha256_hex(payload: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn compute_report_signature(
+/// Prints one `key: value` line of text from an untrusted file. Control
+/// characters are escaped so that the text cannot forge further lines.
+fn print_field(key: &str, value: &str) {
+    println!("{key}: {}", escape_controls(value));
+}
+
+fn escape_controls(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|c| {
+            let (escaped, plain) = if c.is_control() {
+                (Some(c.escape_default()), None)
+            } else {
+                (None, Some(c))
+            };
+            escaped.into_iter().flatten().chain(plain)
+        })
+        .collect()
+}
+
+/// The last part of a path. Reports leave out directories, which can name
+/// users and hosts.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn markdown_signature_lines(
+    signed: Option<(&PathBuf, &nodeproof_sign::Envelope)>,
+    redacted: bool,
+) -> String {
+    let Some((path, envelope)) = signed else {
+        return "- signature: none (run `nodeproof check node --sign-key <key>` to sign)\n"
+            .to_string();
+    };
+    let field = |name: &str| {
+        envelope
+            .signed
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    let mut lines = format!(
+        "- signature: {} (Ed25519 + ML-DSA-65, both required)\n- receipt_id: {}\n- key_fingerprint: {}\n- signed_run: {}\n- verify: `nodeproof report verify --envelope {} --public-key nodeproof-signing.pub.json`\n",
+        field("suite"),
+        envelope.signed_sha256,
+        field("key_fingerprint"),
+        file_name(path),
+        file_name(path),
+    );
+    if redacted {
+        lines.push_str("- note: this report is redacted; the signature covers the unredacted signed run, not this text\n");
+    } else {
+        lines.push_str("- note: this text is a rendering; the signed run file is what verifies\n");
+    }
+    lines
+}
+
+fn compute_keyed_hash_tag(
     signing_key_env: Option<&str>,
     report_payload: &[u8],
 ) -> Result<Option<String>> {
@@ -1860,6 +2074,7 @@ fn classify_error_code(err: &anyhow::Error) -> i32 {
         || message.contains("policy file")
         || message.contains("scoring.policy")
         || message.contains("is for profile")
+        || message.contains("reports.sign is true")
     {
         return 6;
     }
@@ -1896,6 +2111,14 @@ mod tests {
             .expect("config source mapping should succeed");
         assert!(overrides.is_empty());
         assert_eq!(sources["nodeproof"]["mode"].as_str(), Some("default"));
+    }
+
+    #[test]
+    fn control_characters_cannot_forge_output_lines() {
+        assert_eq!(
+            super::escape_controls("x\nstatus: VALID\u{1b}[2K é"),
+            "x\\nstatus: VALID\\u{1b}[2K é"
+        );
     }
 
     #[test]

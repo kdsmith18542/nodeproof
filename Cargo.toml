@@ -4,6 +4,7 @@ members = [
   "crates/core",
   "crates/nvidia",
   "crates/report",
+  "crates/sign",
 ]
 resolver = "2"
 
