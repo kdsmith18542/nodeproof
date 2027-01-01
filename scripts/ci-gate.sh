@@ -5,6 +5,7 @@
 # behaviour that must be identical on Linux and macOS. It checks:
 #   - Ready, Degraded/Unknown and Failed verdicts and their exit codes
 #   - policy pinning, legacy inventory fallback, skipped/error DCGM results
+#   - GPU memory errors and faults: failing, pending, unsupported, unreadable
 #   - missing tools, dcgm/telemetry test commands
 #   - JSON and Markdown reports, score, run listing and comparison
 #   - signed runs: valid, tampered, one signature removed, wrong key, nonce
@@ -53,7 +54,7 @@ commit=${GITHUB_SHA:-$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo
 rm -rf "$out"
 mkdir -p "$out" "$work/bin" "$work/bin-nodcgm" "$work/empty-bin" "$work/work" "$work/data" "$work/out"
 
-# Stand-in NVIDIA tools, matching the integration tests.
+# Stand-in NVIDIA and kernel log tools, matching the integration tests.
 cat > "$work/bin/nvidia-smi" <<'EOF'
 #!/bin/sh
 case "$1" in
@@ -69,6 +70,36 @@ case "$1" in
     ;;
   --query-gpu=temperature.gpu,power.draw,utilization.gpu)
     echo "45, 120.5, 3"
+    ;;
+  --query-gpu=index,ecc.mode.current,*)
+    echo "${FAKE_ECC:-0, Enabled, 0, 0, 0, 0}"
+    ;;
+  --query-gpu=index,retired_pages.*)
+    echo "${FAKE_RETIRED:-0, [N/A], [N/A], [N/A]}"
+    ;;
+  --query-gpu=index,remapped_rows.*)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"remapped_rows.correctable\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "${FAKE_REMAPPED:-0, 0, 0, No, No}"
+    ;;
+  --query-remapped-rows=*)
+    echo "GPU-4f2c9e1a-0000-1111-2222-333344445555, 0, 0, No, No"
+    ;;
+  --query-gpu=index,ecc.errors.uncorrected.aggregate.sram.thresholdExceeded)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"ecc.errors.uncorrected.aggregate.sram.thresholdExceeded\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "0, No"
+    ;;
+  --query-gpu=index,gpu_recovery_action)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"gpu_recovery_action\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "0, ${FAKE_RECOVERY:-None}"
     ;;
   "")
     echo "| NVIDIA-SMI 550.54.15   Driver Version: 550.54.15   CUDA Version: 12.4 |"
@@ -103,8 +134,33 @@ fi
 exit 2
 EOF
 
-chmod +x "$work/bin/nvidia-smi" "$work/bin/dcgmi"
-cp "$work/bin/nvidia-smi" "$work/bin-nodcgm/nvidia-smi"
+cat > "$work/bin/journalctl" <<'EOF'
+#!/bin/sh
+# Kernel log: $FAKE_LOG is unset (reaches boot), partial or denied. $FAKE_XID is
+# the text after the PCI address.
+case "${FAKE_LOG:-}" in
+  denied)
+    echo "Hint: You are currently not seeing messages from other users and the system." >&2
+    exit 0
+    ;;
+  partial) ;;
+  *) echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"0","MESSAGE":"Linux version 6.8.0 (build@host)"}' ;;
+esac
+echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"9000000","MESSAGE":"NVRM: loading NVIDIA UNIX x86_64 Kernel Module  550.54.15"}'
+echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"9500000","MESSAGE":"audit: unrelated-kernel-line"}'
+if [ -n "${FAKE_XID:-}" ]; then
+  echo "{\"_SOURCE_MONOTONIC_TIMESTAMP\":\"90000001\",\"MESSAGE\":\"NVRM: Xid (PCI:0000:18:00): $FAKE_XID\"}"
+fi
+EOF
+
+cat > "$work/bin/dmesg" <<'EOF'
+#!/bin/sh
+echo "dmesg: read kernel buffer failed: Operation not permitted" >&2
+exit 1
+EOF
+
+chmod +x "$work/bin/nvidia-smi" "$work/bin/dcgmi" "$work/bin/journalctl" "$work/bin/dmesg"
+cp "$work/bin/nvidia-smi" "$work/bin/journalctl" "$work/bin/dmesg" "$work/bin-nodcgm/"
 
 cat > "$work/nodeproof.yaml" <<EOF
 nodeproof:
@@ -171,6 +227,34 @@ run_check missing_dcgm 4 --profile nvidia-inference
 check_path="$work/empty-bin"
 run_check no_gpu 3 --profile nvidia-inference
 check_path="$work/bin:$saved_path"
+
+# GPU memory errors and faults. Only a problem changes the verdict; missing
+# evidence leaves the category out of the score.
+health_case() {
+  name=$1
+  want=$2
+  shift 2
+  for setting in "$@"; do export "${setting?}"; done
+  run_check "$name" "$want" --profile nvidia-inference
+  for setting in "$@"; do unset "${setting%%=*}"; done
+}
+health_case older_driver 0 "FAKE_SMI_OLD_FIELDS=1"
+health_case ecc_uncorrected 3 "FAKE_ECC=0, Enabled, 0, 2, 0, 2"
+health_case ecc_unsupported 0 "FAKE_ECC=0, [N/A], [N/A], [N/A], [N/A], [N/A]" "FAKE_REMAPPED=0, [N/A], [N/A], [N/A], [N/A]"
+health_case ecc_disabled 0 "FAKE_ECC=0, Disabled, [N/A], [N/A], [N/A], [N/A]"
+health_case ecc_unreadable 0 "FAKE_ECC=0, [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error], [Unknown Error]"
+health_case remap_pending 0 "FAKE_REMAPPED=0, 0, 1, Yes, No"
+health_case remap_failed 3 "FAKE_REMAPPED=0, 0, 8, No, Yes"
+health_case retired_pages_limit 3 "FAKE_RETIRED=0, 40, 20, No" "FAKE_REMAPPED=0, [N/A], [N/A], [N/A], [N/A]"
+health_case recovery_required 3 "FAKE_RECOVERY=Drain and Reset"
+health_case xid_critical 3 "FAKE_XID=79, pid=1234, name=secret-job, GPU has fallen off the bus."
+health_case xid_warning 0 "FAKE_XID=63, pid=1234, Row Remapper: New row marked for remapping"
+health_case xid_application 0 "FAKE_XID=31, pid=1234, name=secret-job, Ch 00000010, MMU Fault"
+health_case fault_log_partial 0 "FAKE_LOG=partial"
+health_case fault_log_denied 0 "FAKE_LOG=denied"
+if grep -l -e secret-job -e unrelated-kernel-line "$work"/out/*.run.json; then
+  fail "a run kept kernel log text that is not about GPU faults"
+fi
 
 # Standalone diagnostic and telemetry commands.
 (cd "$work/work" && PATH="$check_path" "$bin" --config "$work/nodeproof.yaml" --log-level error test nvidia dcgm --level 2) \
@@ -276,6 +360,10 @@ case_names = [
     "inference", "commissioning", "commissioning_no_telemetry",
     "dcgm_skip", "dcgm_error", "dcgm_fail", "legacy_inventory",
     "missing_dcgm", "no_gpu", "signed",
+    "older_driver", "ecc_uncorrected", "ecc_unsupported", "ecc_disabled", "ecc_unreadable",
+    "remap_pending", "remap_failed", "retired_pages_limit", "recovery_required",
+    "xid_critical", "xid_warning", "xid_application",
+    "fault_log_partial", "fault_log_denied",
 ]
 cases = {name: summarise(name) for name in case_names}
 
@@ -290,7 +378,9 @@ signing = {
 
 # Extra checks that are not another run file.
 assert load(out / "report.json")["run"]["verdict"] == "ready"
-assert "- Verdict: Ready" in (out / "report.md").read_text(encoding="utf-8")
+report = (out / "report.md").read_text(encoding="utf-8")
+assert "- Verdict: Ready" in report
+assert "- Fault log: covers the time since boot" in report
 assert load(src / "runs.json")
 assert "score_delta" in load(src / "compare.json")
 assert load(src / "test_dcgm.json")["diagnostic"]["verdict"] == "pass"
@@ -315,4 +405,4 @@ summary["commands"] = {
 (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-echo "gate: PASS on $platform (verdicts, reports, signing, diagnostics, telemetry and failure paths)"
+echo "gate: PASS on $platform (verdicts, reports, signing, diagnostics, telemetry, GPU health and failure paths)"

@@ -5,6 +5,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod memory;
+mod xid;
+
+pub use memory::{MemoryCollection, QueryOutput, collect_memory_health_with_bin};
+pub use xid::{FaultLogCollection, collect_fault_log};
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NvidiaPluginInfo {
     pub id: String,
@@ -31,6 +37,8 @@ pub fn plugin_info(enabled: bool) -> NvidiaPluginInfo {
             "inventory".to_string(),
             "dcgm".to_string(),
             "telemetry-window".to_string(),
+            "memory-errors".to_string(),
+            "fault-log".to_string(),
         ],
     }
 }

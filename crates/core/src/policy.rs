@@ -56,6 +56,29 @@ pub struct HardFailRules {
     pub critical_dcgm_failure: bool,
     #[serde(default = "default_true")]
     pub severe_thermal_throttle: bool,
+    /// The rules below are `None` only in runs recorded before they existed.
+    /// [`load_policy`] turns a rule the policy file leaves out into `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_failure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncorrected_memory_errors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_recovery_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_xid: Option<bool>,
+}
+
+impl HardFailRules {
+    fn fill_defaults(&mut self) {
+        for rule in [
+            &mut self.gpu_memory_failure,
+            &mut self.uncorrected_memory_errors,
+            &mut self.gpu_recovery_required,
+            &mut self.critical_xid,
+        ] {
+            rule.get_or_insert(true);
+        }
+    }
 }
 
 impl Default for HardFailRules {
@@ -65,6 +88,10 @@ impl Default for HardFailRules {
             driver_unusable: true,
             critical_dcgm_failure: true,
             severe_thermal_throttle: true,
+            gpu_memory_failure: Some(true),
+            uncorrected_memory_errors: Some(true),
+            gpu_recovery_required: Some(true),
+            critical_xid: Some(true),
         }
     }
 }
@@ -91,7 +118,7 @@ impl Default for WarningThresholds {
 
 /// Version tag recorded when no policy file is given. Bump it whenever the
 /// built-in thresholds or rules change, so old and new reports stay distinct.
-pub const BUILT_IN_POLICY_VERSION: &str = "nodeproof-builtin-policy/v1";
+pub const BUILT_IN_POLICY_VERSION: &str = "nodeproof-builtin-policy/v2";
 
 const POLICY_HASH_DOMAIN: &str = "nodeproof/policy/v1";
 
@@ -194,6 +221,7 @@ pub fn load_policy(
         .with_context(|| format!("failed reading policy {}", path.display()))?;
     let mut policy: Policy = serde_yaml::from_slice(&raw)
         .with_context(|| format!("failed parsing policy {}", path.display()))?;
+    policy.hard_fail.fill_defaults();
     if policy.profile.trim().is_empty() {
         policy.profile = profile.to_string();
     } else if !aliases.contains(&policy.profile.trim().to_lowercase()) {
@@ -371,6 +399,30 @@ mod tests {
             weights(),
         );
         assert_eq!(built_in.policy_sha256, again.policy_sha256);
+    }
+
+    #[test]
+    fn omitted_gpu_health_rules_are_on_and_old_records_stay_unchanged() {
+        let dir = temp_dir("health-rules");
+        let path = dir.join("policy.yaml");
+        std::fs::write(
+            &path,
+            LENIENT.replace("hard_fail:\n", "hard_fail:\n  critical_xid: false\n"),
+        )
+        .unwrap();
+        let rules = load_policy(&Config::default(), "commissioning", Some(&path))
+            .unwrap()
+            .policy
+            .hard_fail;
+        assert_eq!(rules.critical_xid, Some(false));
+        assert_eq!(rules.gpu_memory_failure, Some(true));
+        assert_eq!(rules.uncorrected_memory_errors, Some(true));
+        assert_eq!(rules.gpu_recovery_required, Some(true));
+
+        // A run scored before these rules existed must not seem to have had them.
+        let old = r#"{"no_gpu_detected":true,"driver_unusable":true,"critical_dcgm_failure":true,"severe_thermal_throttle":true}"#;
+        let parsed: super::HardFailRules = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
     }
 
     #[test]

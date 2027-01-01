@@ -1,4 +1,4 @@
-use nodeproof_core::{NodeCheckRun, NodeScanResult};
+use nodeproof_core::{FaultLogStatus, NodeCheckRun, NodeScanResult, Reading};
 
 pub fn render_scan_markdown(scan: &NodeScanResult) -> String {
     format!(
@@ -50,8 +50,14 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
                 ));
             } else {
                 score_lines.push_str(&format!(
-                    "- {}: not checked (weight {}%{required}, no points)\n",
-                    category.category, category.weight_percent
+                    "- {}: not checked (weight {}%{required}, no points){}\n",
+                    category.category,
+                    category.weight_percent,
+                    if category.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", category.detail)
+                    }
                 ));
             }
         }
@@ -105,6 +111,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
     let identity_lines = render_identity_lines(run);
     let policy_lines = render_policy_lines(run);
     let provenance_lines = render_provenance_lines(run);
+    let health_lines = render_health_lines(run);
 
     format!(
         "# NodeProof Report\n\n\
@@ -125,6 +132,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
          ## 3a. Policy\n{}\n\
          ## 3b. Tool Provenance\n{}\n\
          ## 4. Score Summary\n{}\n\
+         ## 5. GPU Memory and Faults\n{}\n\
          ## 10. Findings\n{}\n\
          ## 12. Evidence Index\n{}\n\
          ## 14. Appendix: Raw Command Summaries\n{}\n\
@@ -145,6 +153,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
         policy_lines,
         provenance_lines,
         score_lines,
+        health_lines,
         findings_lines,
         evidence_lines,
         command_lines,
@@ -189,6 +198,85 @@ fn render_identity_lines(run: &NodeCheckRun) -> String {
         }
     }
     out
+}
+
+fn render_health_lines(run: &NodeCheckRun) -> String {
+    let Some(health) = &run.gpu_health else {
+        return "- Not checked in this run\n".to_string();
+    };
+    let mut out = String::new();
+    for gpu in &health.memory {
+        out.push_str(&format!(
+            "- GPU {}: ECC {}; recovery action {}\n",
+            gpu.index, gpu.ecc_mode, gpu.recovery_action
+        ));
+        out.push_str(&format!(
+            "  - Uncorrectable errors: {} since driver load, {} over the board's life\n",
+            gpu.uncorrected_since_load, gpu.uncorrected_lifetime
+        ));
+        out.push_str(&format!(
+            "  - Corrected errors: {} since driver load, {} over the board's life\n",
+            gpu.corrected_since_load, gpu.corrected_lifetime
+        ));
+        out.push_str(&format!(
+            "  - SRAM error threshold exceeded: {}\n",
+            yes_no(&gpu.sram_threshold_exceeded)
+        ));
+        // A GPU has page retirement or row remapping, not both.
+        if gpu.retired_pages_double_bit != Reading::UnsupportedByGpu {
+            out.push_str(&format!(
+                "  - Retired pages: {} single-bit, {} double-bit; pending: {}\n",
+                gpu.retired_pages_single_bit,
+                gpu.retired_pages_double_bit,
+                yes_no(&gpu.retirement_pending)
+            ));
+        }
+        if gpu.remapped_rows_uncorrected != Reading::UnsupportedByGpu {
+            out.push_str(&format!(
+                "  - Remapped rows: {} corrected, {} uncorrectable; pending: {}; failed: {}\n",
+                gpu.remapped_rows_corrected,
+                gpu.remapped_rows_uncorrected,
+                yes_no(&gpu.remap_pending),
+                yes_no(&gpu.remap_failed)
+            ));
+        }
+    }
+
+    let log = &health.fault_log;
+    out.push_str(&format!(
+        "- Fault log: {}\n",
+        match log.status {
+            FaultLogStatus::SinceBoot => "covers the time since boot".to_string(),
+            _ => log.problem.clone().unwrap_or_default(),
+        }
+    ));
+    if let Some(seconds) = log.uptime_seconds {
+        out.push_str(&format!(
+            "- Time since boot: {:.1} hours\n",
+            seconds as f64 / 3600.0
+        ));
+    }
+    for xid in &log.xids {
+        out.push_str(&format!(
+            "- Xid {} ({}) x{} on {}\n",
+            xid.code,
+            xid.name,
+            xid.count,
+            xid.gpu_index.map_or_else(
+                || format!("PCI {} (not in the inventory)", xid.pci),
+                |index| format!("GPU {index}")
+            )
+        ));
+    }
+    out
+}
+
+fn yes_no(reading: &Reading<bool>) -> String {
+    match reading.value() {
+        Some(true) => "yes".to_string(),
+        Some(false) => "no".to_string(),
+        None => reading.to_string(),
+    }
 }
 
 fn render_policy_lines(run: &NodeCheckRun) -> String {

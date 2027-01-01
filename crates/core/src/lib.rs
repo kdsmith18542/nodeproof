@@ -1,4 +1,5 @@
 pub mod config;
+pub mod health;
 pub mod identity;
 pub mod policy;
 pub mod run;
@@ -7,6 +8,9 @@ pub mod scan;
 pub use config::{
     Config, ConfigPath, NodeProofConfig, PluginSettings, RedactSettings, ReportsSettings,
     SecuritySettings, ensure_local_dirs, load_config,
+};
+pub use health::{
+    FaultLog, FaultLogStatus, GpuHealthRecord, GpuMemoryHealth, Reading, XidClass, XidRecord,
 };
 pub use identity::{
     GpuIdentity, NodeIdentity, derive_node_identity, detect_hostname, detect_node_identity,

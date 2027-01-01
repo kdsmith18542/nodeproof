@@ -24,11 +24,11 @@ cargo test --locked --workspace
 cargo build --release --locked
 ```
 
-The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi` and `dcgmi` shell scripts and run on Unix platforms; unit tests, including signing and verification, run everywhere. The signing tests include the Project Wycheproof ML-DSA-65 vectors and a stored signed run that every version must accept.
+The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` shell scripts and run on Unix platforms; unit tests, including signing and verification, run everywhere. The signing tests include the Project Wycheproof ML-DSA-65 vectors and a stored signed run that every version must accept.
 
 ## Conformance gate
 
-The gate drives the real binary through every user-facing command with stand-in NVIDIA tools and records canonical results for cross-platform comparison:
+The gate drives the real binary through every user-facing command with stand-in NVIDIA and kernel log tools and records canonical results for cross-platform comparison:
 
 ```sh
 cargo build --locked -p nodeproof
@@ -41,6 +41,7 @@ It needs Bash and Python 3 on Linux or macOS. It checks:
 - commissioning with a telemetry window, and the missing-telemetry Unknown path
 - skipped and error DCGM results, failed DCGM diagnostics and legacy inventory fallback
 - missing DCGM and missing GPU paths
+- GPU memory errors and faults: healthy, failing, pending repair, no ECC, ECC off, unreadable, older drivers, and a partial or unreadable kernel log
 - `test nvidia dcgm`, `telemetry-window`, `plugins`, `config` and `scan node`
 - JSON and Markdown reports, `score latest`, `runs list` and `runs compare`
 - `keys generate`, signed runs and `report verify`, including tampered runs, a missing signature, the wrong key and the wrong nonce
@@ -94,4 +95,4 @@ The workflow creates tag `v<version>` and a GitHub release with the archives and
 
 ## Real GPU validation
 
-CI cannot exercise NVIDIA drivers, DCGM or GPU hardware. Before relying on a release for a node, run `nodeproof check node` with the intended profile on that node and review the saved run and report. DCGM level 2 and higher run active diagnostics, so use an idle node.
+CI cannot exercise NVIDIA drivers, DCGM or GPU hardware. Before relying on a release for a node, run `nodeproof check node` with the intended profile on that node and review the saved run and report, including the GPU memory and fault section. DCGM level 2 and higher run active diagnostics, so use an idle node.
