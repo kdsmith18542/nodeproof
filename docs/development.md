@@ -8,6 +8,7 @@
 | `crates/core` | Configuration, node identity, policies and run storage |
 | `crates/nvidia` | `nvidia-smi` and `dcgmi` wrappers and parsers |
 | `crates/report` | Markdown rendering |
+| `crates/sign` | Ed25519 and ML-DSA-65 signing, canonical JSON and verification |
 | `scripts/ci-gate.sh` | Unix conformance gate using stand-in NVIDIA tools |
 | `docs` | Reference and development documentation |
 | `examples` | Sample configuration and policy files |
@@ -23,7 +24,7 @@ cargo test --locked --workspace
 cargo build --release --locked
 ```
 
-The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi` and `dcgmi` shell scripts and run on Unix platforms; unit tests run everywhere.
+The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi` and `dcgmi` shell scripts and run on Unix platforms; unit tests, including signing and verification, run everywhere. The signing tests include the Project Wycheproof ML-DSA-65 vectors and a stored signed run that every version must accept.
 
 ## Conformance gate
 
@@ -42,6 +43,7 @@ It needs Bash and Python 3 on Linux or macOS. It checks:
 - missing DCGM and missing GPU paths
 - `test nvidia dcgm`, `telemetry-window`, `plugins`, `config` and `scan node`
 - JSON and Markdown reports, `score latest`, `runs list` and `runs compare`
+- `keys generate`, signed runs and `report verify`, including tampered runs, a missing signature, the wrong key and the wrong nonce
 
 Output goes to `artifacts/ci-gate` by default: `cases.json`, `summary.json`, `report.json`, `report.md` and `plugins.json`. Set `NODEPROOF_BIN` to test an existing binary without building.
 

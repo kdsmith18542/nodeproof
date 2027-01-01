@@ -1,0 +1,19 @@
+[package]
+name = "nodeproof-sign"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Hybrid Ed25519 + ML-DSA-65 signing and verification for NodeProof reports"
+
+[dependencies]
+anyhow.workspace = true
+humantime.workspace = true
+serde.workspace = true
+# `float_roundtrip`: a number must read back as exactly the value that was signed.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+base64 = "0.23.1"
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+serde_json_canonicalizer = "0.4.1"
+zeroize = "1.9"

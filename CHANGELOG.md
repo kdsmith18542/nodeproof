@@ -16,6 +16,7 @@ cargo build --release --locked
 - DCGM diagnostics levels 1–4, with a pass counted only for JSON output, exit status 0, the required level and every required test completed.
 - Telemetry windows for temperature, power and utilization sampling.
 - Policy-based scoring for `nvidia-inference`, `nvidia-training` and `nvidia-commissioning`, with pinned policies, hard-fail rules and weighted category breakdowns.
+- Signed runs: `keys generate`, `check node --sign-key` and offline `report verify`. Runs are signed with Ed25519 and ML-DSA-65, and verification requires both signatures.
 - Markdown and JSON reports with redaction options, raw tool output hashes and local run history and comparison.
 - Cross-platform CI on Linux x64, Linux ARM64, macOS and Windows, including a Unix conformance gate with stand-in NVIDIA tools, cross-platform release archives with SHA-256 checksums, cross-platform conformance comparison, a nightly Apple silicon workflow and a manual release workflow.
 
@@ -23,4 +24,4 @@ cargo build --release --locked
 
 - ECC, retired-page, row-remap and XID checks, container GPU access, NCCL and multi-node checks, Kubernetes/Slurm/Prometheus integration, server and agent modes, and HTML/PDF reports are not implemented.
 - CI uses stand-in `nvidia-smi` and `dcgmi` tools rather than GPU hardware.
-- Reports are not digitally signed and stored runs are plain JSON.
+- Signing keys have no revocation, expiry or trusted timestamps. Reports are not signed themselves, and unsigned stored runs are plain JSON.
