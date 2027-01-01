@@ -19,6 +19,36 @@ case "$1" in
     echo "0, NVIDIA H100 80GB HBM3, 550.54.15, 81559, GPU-4f2c9e1a-0000-1111-2222-333344445555, 1650123456789, 00000000:18:00.0, 96.00.89.00.01";;
   --query-gpu=name,driver_version,memory.total) echo "NVIDIA H100 80GB HBM3, 550.54.15, 81559";;
   --query-gpu=temperature.gpu,power.draw,utilization.gpu) echo "45, 120.5, 3";;
+  --query-gpu=index,ecc.mode.current,*)
+    echo "${FAKE_ECC:-0, Enabled, 0, 0, 0, 0}"
+    ;;
+  --query-gpu=index,retired_pages.*)
+    echo "${FAKE_RETIRED:-0, [N/A], [N/A], [N/A]}"
+    ;;
+  --query-gpu=index,remapped_rows.*)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"remapped_rows.correctable\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "${FAKE_REMAPPED:-0, 0, 0, No, No}"
+    ;;
+  --query-remapped-rows=*)
+    echo "GPU-4f2c9e1a-0000-1111-2222-333344445555, 0, 0, No, No"
+    ;;
+  --query-gpu=index,ecc.errors.uncorrected.aggregate.sram.thresholdExceeded)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"ecc.errors.uncorrected.aggregate.sram.thresholdExceeded\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "0, No"
+    ;;
+  --query-gpu=index,gpu_recovery_action)
+    if [ -n "${FAKE_SMI_OLD_FIELDS:-}" ]; then
+      echo "Field \"gpu_recovery_action\" is not a valid field to query." >&2
+      exit 2
+    fi
+    echo "0, ${FAKE_RECOVERY:-None}"
+    ;;
   "") echo "| NVIDIA-SMI 550.54.15   Driver Version: 550.54.15   CUDA Version: 12.4 |";;
   *) echo "unexpected args: $*" >&2; exit 9;;
 esac
@@ -46,6 +76,31 @@ fi
 exit 2
 "#;
 
+/// Stand-in `journalctl`; see its own comment for the settings.
+const FAKE_JOURNALCTL: &str = r#"#!/bin/sh
+# Kernel log: $FAKE_LOG is unset (reaches boot), partial or denied. $FAKE_XID is
+# the text after the PCI address.
+case "${FAKE_LOG:-}" in
+  denied)
+    echo "Hint: You are currently not seeing messages from other users and the system." >&2
+    exit 0
+    ;;
+  partial) ;;
+  *) echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"0","MESSAGE":"Linux version 6.8.0 (build@host)"}' ;;
+esac
+echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"9000000","MESSAGE":"NVRM: loading NVIDIA UNIX x86_64 Kernel Module  550.54.15"}'
+echo '{"_SOURCE_MONOTONIC_TIMESTAMP":"9500000","MESSAGE":"audit: unrelated-kernel-line"}'
+if [ -n "${FAKE_XID:-}" ]; then
+  echo "{\"_SOURCE_MONOTONIC_TIMESTAMP\":\"90000001\",\"MESSAGE\":\"NVRM: Xid (PCI:0000:18:00): $FAKE_XID\"}"
+fi
+"#;
+
+/// Stand-in `dmesg` that is never allowed to read the log.
+const FAKE_DMESG: &str = r#"#!/bin/sh
+echo "dmesg: read kernel buffer failed: Operation not permitted" >&2
+exit 1
+"#;
+
 const LENIENT_POLICY: &str = "profile: commissioning
 score_thresholds:
   ready: 50
@@ -69,6 +124,8 @@ impl Sandbox {
         std::fs::create_dir_all(root.join("work")).unwrap();
         write_script(&root.join("bin/nvidia-smi"), FAKE_NVIDIA_SMI);
         write_script(&root.join("bin/dcgmi"), FAKE_DCGMI);
+        write_script(&root.join("bin/journalctl"), FAKE_JOURNALCTL);
+        write_script(&root.join("bin/dmesg"), FAKE_DMESG);
         std::fs::write(
             root.join("nodeproof.yaml"),
             format!(
@@ -303,9 +360,13 @@ fn commissioning_with_full_level_3_and_telemetry_is_ready() {
     );
 
     // Unchecked categories add no points; the rest still sum to the score.
-    let memory = category(&run, "Memory/ECC/error indicators");
-    assert_eq!(memory["evidenced"], false);
-    assert_eq!(memory["weighted_points"], 0.0);
+    assert_eq!(
+        category(&run, "Memory/ECC/error indicators")["evidenced"],
+        true
+    );
+    let container = category(&run, "Container/workload access");
+    assert_eq!(container["evidenced"], false);
+    assert_eq!(container["weighted_points"], 0.0);
     let total: f64 = run["score_breakdown"]
         .as_array()
         .unwrap()
@@ -375,6 +436,152 @@ fn missing_dcgm_gives_unknown_not_a_partial_score() {
     assert_eq!(output.status.code(), Some(4), "{}", stdout(&output));
     let run = saved_run(&output);
     assert_eq!(run["verdict"], "unknown");
+}
+
+#[test]
+fn clean_memory_and_fault_checks_score_and_keep_raw_output() {
+    let sandbox = Sandbox::new("health-clean");
+    let output = sandbox.check(&["--profile", "nvidia-inference"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert_eq!(
+        category(&run, "Memory/ECC/error indicators")["category_score"],
+        100
+    );
+    let ids = finding_ids(&run);
+    assert!(ids.contains(&"memory-errors-clean".to_string()), "{ids:?}");
+    assert!(ids.contains(&"gpu-fault-log-clean".to_string()), "{ids:?}");
+    for source in ["nvidia-smi.memory-errors", "kernel-log.xid"] {
+        let raw = run["raw_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source"] == source)
+            .unwrap_or_else(|| panic!("no raw output from {source}"));
+        assert!(
+            run["evidence"].as_array().unwrap().iter().any(|e| {
+                e["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains(raw["sha256"].as_str().unwrap())
+            }),
+            "{source} hash is not in the evidence index"
+        );
+    }
+    assert!(!run.to_string().contains("unrelated-kernel-line"));
+}
+
+#[test]
+fn drivers_without_the_newer_fields_still_get_checked() {
+    let sandbox = Sandbox::new("health-older");
+    let run = saved_run(&sandbox.check(&[], &[("FAKE_SMI_OLD_FIELDS", "1")]));
+    let gpu = &run["gpu_health"]["memory"][0];
+    assert_eq!(gpu["recovery_action"], "unsupported-by-driver");
+    assert_eq!(gpu["sram_threshold_exceeded"], "unsupported-by-driver");
+    // Row remaps come from the older query, matched by UUID.
+    assert_eq!(gpu["remap_failed"]["value"], false);
+    assert_eq!(
+        category(&run, "Memory/ECC/error indicators")["category_score"],
+        100
+    );
+}
+
+/// Loading and saving a run recorded before these checks existed must not add
+/// anything to it, or its report would describe rules it was not scored with.
+#[test]
+fn older_runs_are_reproduced_unchanged() {
+    let sandbox = Sandbox::new("health-old-run");
+    let mut old = saved_run(&sandbox.check(&[], &[]));
+    old.as_object_mut().unwrap().remove("gpu_health").unwrap();
+    let rules = old["policy"]["policy"]["hard_fail"]
+        .as_object_mut()
+        .unwrap();
+    for rule in [
+        "gpu_memory_failure",
+        "uncorrected_memory_errors",
+        "gpu_recovery_required",
+        "critical_xid",
+    ] {
+        rules.remove(rule).unwrap();
+    }
+    let run: nodeproof_core::NodeCheckRun = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&run).unwrap(), old);
+}
+
+#[test]
+fn a_fault_fails_the_node_unless_the_policy_turns_the_rule_off() {
+    let sandbox = Sandbox::new("health-xid");
+    let fault = [(
+        "FAKE_XID",
+        "79, pid=1, name=secret-job, GPU has fallen off the bus.",
+    )];
+    let output = sandbox.check(&["--profile", "nvidia-inference"], &fault);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert_eq!(run["gpu_health"]["fault_log"]["xids"][0]["gpu_index"], 0);
+    assert!(!run.to_string().contains("secret-job"));
+
+    let policy = sandbox.root.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "profile: nvidia-inference\nscore_thresholds: {}\nhard_fail:\n  critical_xid: false\nwarnings: {}\n",
+    )
+    .unwrap();
+    let output = sandbox.check(
+        &[
+            "--profile",
+            "nvidia-inference",
+            "--policy",
+            policy.to_str().unwrap(),
+        ],
+        &fault,
+    );
+    // The fault still costs points: 20 of 100 in a category of weight 10.
+    let run = saved_run(&output);
+    assert_ne!(run["verdict"], "failed");
+    assert_eq!(
+        category(&run, "Memory/ECC/error indicators")["category_score"],
+        20
+    );
+}
+
+#[test]
+fn an_unreadable_fault_log_is_reported_and_adds_no_points() {
+    let sandbox = Sandbox::new("health-denied");
+    let output = sandbox.check(
+        &["--profile", "nvidia-inference"],
+        &[("FAKE_LOG", "denied")],
+    );
+    // Not a required category, so the exit code is not "permission denied".
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).contains("no points): the GPU fault log could not be read"));
+    let run = saved_run(&output);
+    assert_eq!(
+        category(&run, "Memory/ECC/error indicators")["evidenced"],
+        false
+    );
+    let problem = run["gpu_health"]["fault_log"]["problem"].as_str().unwrap();
+    assert!(problem.contains("not permitted"), "{problem}");
+}
+
+#[test]
+fn a_pending_repair_counts_when_the_fault_log_is_unreadable() {
+    let sandbox = Sandbox::new("health-pending-denied");
+    let output = sandbox.check(
+        &["--profile", "nvidia-inference"],
+        &[
+            ("FAKE_REMAPPED", "0, 0, 1, Yes, No"),
+            ("FAKE_LOG", "denied"),
+        ],
+    );
+    let run = saved_run(&output);
+    let memory = category(&run, "Memory/ECC/error indicators");
+    assert_eq!(memory["category_score"], 75);
+    assert_eq!(memory["evidenced"], true);
+    let note = "; not checked: the GPU fault log could not be read";
+    assert!(stdout(&output).contains(note), "{}", stdout(&output));
+    let report = stdout(&sandbox.nodeproof(&["report", "generate"], &[]));
+    assert!(report.contains(note), "{report}");
 }
 
 fn line_value(output: &Output, key: &str) -> String {

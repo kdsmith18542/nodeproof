@@ -4,21 +4,22 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use humantime::{parse_duration, parse_rfc3339};
 use nodeproof_core::{
-    ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuIdentity, NodeCheckRun, RawEvidence,
-    ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs, hardware_fingerprint,
-    list_runs, load_config, load_latest_run, load_policy, load_run, new_run, normalize_nonce,
-    now_timestamp, pin_policy, save_run, scan_local_node, sha256_file,
+    ConfigPath, EvidenceItem, Finding, FindingSeverity, GpuHealthRecord, GpuIdentity, NodeCheckRun,
+    RawEvidence, ToolProvenance, ToolRecord, Verdict, complete_run, ensure_local_dirs,
+    hardware_fingerprint, list_runs, load_config, load_latest_run, load_policy, load_run, new_run,
+    normalize_nonce, now_timestamp, pin_policy, save_run, scan_local_node, sha256_file,
 };
 use nodeproof_nvidia::{
-    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm,
-    collect_telemetry_window_with_bin, contains_permission_denied, detect_dcgm_with_bin,
-    detect_inventory_with_bin, plugin_info, run_dcgm_diagnostic_with_bin,
+    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm, collect_fault_log,
+    collect_memory_health_with_bin, collect_telemetry_window_with_bin, contains_permission_denied,
+    detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info, run_dcgm_diagnostic_with_bin,
 };
-use nodeproof_report::render_run_markdown;
+use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_markdown};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
 
+mod health;
 mod scoring;
 mod signing;
 
@@ -451,6 +452,8 @@ fn run() -> Result<()> {
                 let mut inventory_score: Option<u32> = None;
                 let mut driver_score: Option<u32> = None;
                 let mut dcgm_score: Option<u32> = None;
+                let mut memory_score: Option<u32> = None;
+                let mut memory_detail = String::new();
                 let mut collectors_ran = false;
 
                 if !config.plugins.nvidia.enabled {
@@ -746,15 +749,27 @@ fn run() -> Result<()> {
                     }
                 }
 
-                if collectors_ran {
+                // Runs after the diagnostics and the telemetry window, so that
+                // errors they bring out are counted.
+                if let Some(inventory) = inventory_seen.as_ref().filter(|inv| inv.available) {
+                    let gpu_health = collect_gpu_health(inventory, &mut run);
+                    let assessment = health::assess(&gpu_health, &policy.hard_fail);
+                    memory_score = assessment.score;
+                    memory_detail = assessment.detail;
+                    hard_fail |= assessment.hard_fail;
+                    run.findings.extend(assessment.findings);
+                    run.gpu_health = Some(gpu_health);
+                } else if collectors_ran {
                     run.findings.push(Finding {
                         id: "memory-ecc-unchecked".to_string(),
                         severity: FindingSeverity::Info,
                         category: "memory".to_string(),
-                        title: "ECC and memory error counters not checked yet".to_string(),
-                        detail: "This category is left out of the score until ECC, XID and row-remap checks exist.".to_string(),
+                        title: "GPU memory errors and faults not checked".to_string(),
+                        detail: "These checks need a GPU inventory.".to_string(),
                         remediation: None,
                     });
+                }
+                if collectors_ran {
                     run.findings.push(Finding {
                         id: "container-access-unchecked".to_string(),
                         severity: FindingSeverity::Info,
@@ -851,18 +866,18 @@ fn run() -> Result<()> {
                             detail: String::new(),
                         },
                         CategoryInput {
-                            name: "Memory/ECC/error indicators",
+                            name: MEMORY_CATEGORY,
                             weight: profile_weights.memory,
-                            score: None,
+                            score: memory_score,
                             required: false,
-                            detail: "not checked yet".to_string(),
+                            detail: memory_detail,
                         },
                         CategoryInput {
                             name: "Container/workload access",
                             weight: profile_weights.container,
                             score: None,
                             required: false,
-                            detail: "not checked yet".to_string(),
+                            detail: String::new(),
                         },
                     ],
                     profile_weights.evidence,
@@ -907,6 +922,7 @@ fn run() -> Result<()> {
                     &dcgmi_bin,
                     inventory_seen.as_ref(),
                     dcgm_version,
+                    run.gpu_health.as_ref(),
                 ));
                 complete_run(&mut run, run_score, verdict);
                 let run_path = save_run(&config, &run)?;
@@ -1531,13 +1547,19 @@ fn format_category(cat: &nodeproof_core::ScoreBreakdownItem) -> String {
     let required = if cat.required { ", required" } else { "" };
     if cat.evidenced {
         format!(
-            "- {} => {} (weight {}%{required}, weighted {:.1})",
-            cat.category, cat.category_score, cat.weight_percent, cat.weighted_points
+            "- {} => {} (weight {}%{required}, weighted {:.1}){}",
+            cat.category,
+            cat.category_score,
+            cat.weight_percent,
+            cat.weighted_points,
+            missing_note(cat)
         )
     } else {
         format!(
-            "- {} => not checked (weight {}%{required}, no points)",
-            cat.category, cat.weight_percent
+            "- {} => not checked (weight {}%{required}, no points){}",
+            cat.category,
+            cat.weight_percent,
+            missing_note(cat)
         )
     }
 }
@@ -1622,11 +1644,70 @@ fn gpu_identities(inventory: &NvidiaInventory) -> Vec<GpuIdentity> {
         .collect()
 }
 
+/// Read memory error state and the fault log, and keep the raw output.
+fn collect_gpu_health(inventory: &NvidiaInventory, run: &mut NodeCheckRun) -> GpuHealthRecord {
+    let memory = collect_memory_health_with_bin("nvidia-smi", &inventory.gpus);
+    let mut raw = String::new();
+    for query in &memory.queries {
+        run.evidence.push(EvidenceItem::new(
+            "command.nvidia-smi.memory-errors",
+            query.command.clone(),
+            now_timestamp(),
+            "inferred",
+        ));
+        raw.push_str(&format!(
+            "# {}\n{}\n",
+            query.command,
+            query.output.trim_end()
+        ));
+    }
+    let raw = RawEvidence::new("nvidia-smi.memory-errors", raw);
+    run.evidence.push(EvidenceItem::new(
+        "nvidia.memory-errors",
+        format!("gpu_count={}, raw_sha256={}", memory.gpus.len(), raw.sha256),
+        now_timestamp(),
+        "observed-telemetry",
+    ));
+    run.raw_evidence.push(raw);
+
+    let faults = collect_fault_log(&inventory.gpus);
+    for source in &faults.log.sources {
+        run.evidence.push(EvidenceItem::new(
+            "command.kernel-log",
+            source.clone(),
+            now_timestamp(),
+            "inferred",
+        ));
+    }
+    let raw = RawEvidence::new("kernel-log.xid", faults.raw);
+    run.evidence.push(EvidenceItem::new(
+        "kernel-log.xid",
+        format!(
+            "status={:?}, xid_codes={}, uptime_seconds={}, raw_sha256={}",
+            faults.log.status,
+            faults.log.xids.len(),
+            faults
+                .log
+                .uptime_seconds
+                .map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+            raw.sha256
+        ),
+        now_timestamp(),
+        "observed-telemetry",
+    ));
+    run.raw_evidence.push(raw);
+    GpuHealthRecord {
+        memory: memory.gpus,
+        fault_log: faults.log,
+    }
+}
+
 fn build_provenance(
     config: &nodeproof_core::Config,
     dcgmi_bin: &str,
     inventory: Option<&NvidiaInventory>,
     dcgm_version: Option<String>,
+    gpu_health: Option<&GpuHealthRecord>,
 ) -> ToolProvenance {
     let current_exe = std::env::current_exe().ok();
     let mut tools = Vec::new();
@@ -1641,6 +1722,10 @@ fn build_provenance(
         let mut record = ToolRecord::locate("dcgmi", dcgmi_bin);
         record.version = dcgm_version;
         tools.push(record);
+    }
+    for source in gpu_health.iter().flat_map(|h| &h.fault_log.sources) {
+        let name = source.split(' ').next().unwrap_or_default();
+        tools.push(ToolRecord::locate(name, name));
     }
     ToolProvenance {
         nodeproof_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2160,6 +2245,7 @@ mod tests {
             provenance: None,
             nonce: None,
             raw_evidence: Vec::new(),
+            gpu_health: None,
         };
 
         let stale =

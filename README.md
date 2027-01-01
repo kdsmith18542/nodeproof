@@ -6,10 +6,11 @@
 
 Readiness checks for NVIDIA GPU nodes, with reports you can inspect and exit codes you can gate on.
 
-NodeProof runs `nvidia-smi` and `dcgmi`, scores the results against a policy, and writes a Markdown or JSON report. It is a local command-line tool: it makes no network calls and does not change system configuration. DCGM level 2 and higher run active diagnostics on the GPUs, so run checks on idle nodes.
+NodeProof runs `nvidia-smi` and `dcgmi`, reads GPU faults from the kernel log, scores the results against a policy, and writes a Markdown or JSON report. It is a local command-line tool: it makes no network calls and does not change system configuration. DCGM level 2 and higher run active diagnostics on the GPUs, so run checks on idle nodes.
 
 - **GPU inventory and identity.** Records GPU name, UUID, serial, PCI bus ID, VBIOS version, driver version and memory total.
 - **Evidence-based DCGM checks.** A DCGM pass counts only when the output is JSON, `dcgmi` exited 0, the required level ran, and every required test completed.
+- **GPU memory and fault checks.** Reads ECC error counts, retired pages, remapped rows, the driver's recovery action and the Xid faults logged since boot.
 - **Policy-based scoring.** Reports a verdict of Ready, Degraded, Risky, Failed or Unknown, with a per-category score breakdown.
 - **Signed runs.** Signs a run with Ed25519 and ML-DSA-65 (FIPS 204, post-quantum). Anyone with the signer's public key can check it offline.
 - **Inspectable reports.** Markdown and JSON output, redaction options, raw tool output hashes, policy pinning and run history.
@@ -28,7 +29,7 @@ Version 0.1.0, pre-release. There are no binary releases yet. CI tests the CLI w
 | Markdown and JSON reports with redaction | Available |
 | Local run history and comparison | Available |
 | Signed runs and offline verification | Available |
-| ECC, retired-page, row-remap and XID checks | Not implemented |
+| ECC, retired-page, row-remap and Xid checks | Available, tested only with stand-in tools |
 | Container GPU access check | Not implemented |
 | NCCL and multi-node checks | Not implemented |
 | Kubernetes, Slurm and Prometheus integration | Not implemented |
@@ -39,7 +40,7 @@ Checks that are not implemented are reported as "not checked" and left out of th
 
 ## Quick start
 
-Requires a current stable Rust toolchain. Checks also need the NVIDIA driver, and [DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html) for diagnostics.
+Requires a current stable Rust toolchain. Checks also need the NVIDIA driver, and [DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html) for diagnostics. Reading GPU faults from the kernel log needs root, or membership of the `systemd-journal` or `adm` group on most distributions.
 
 ```sh
 git clone https://github.com/kdsmith18542/nodeproof.git
@@ -100,6 +101,7 @@ Level 3 takes about 15–35 minutes. Without the evidence a profile requires, th
 |---|---|
 | What the node and its GPUs are | `nvidia-smi` inventory and a node ID derived from the machine ID |
 | What the vendor tools returned | Raw output is kept in the run file and indexed by SHA-256; provenance records the tool paths and binary hashes |
+| Whether GPU memory or the driver reported errors | ECC counters, repair state and recovery action from `nvidia-smi`; Xid faults since boot from the kernel log |
 | Why a verdict was reached | Findings and the weighted category breakdown, scored with a pinned policy |
 | Who signed the run, and that it has not changed since | `report verify` with the signer's public key, for runs signed with `--sign-key` |
 | Whether the evidence is complete | Required categories must be measured; missing or skipped DCGM tests do not count as passes |
@@ -109,10 +111,12 @@ Level 3 takes about 15–35 minutes. Without the evidence a profile requires, th
 - A signature proves which key signed a run and that the run has not changed since. It does not show that a neutral party checked the machine: the operator who runs the check also holds the key.
 - Signing is optional. Unsigned runs are plain JSON files that anyone with write access can edit. Markdown and JSON reports are not signed themselves; only the signed run file can be verified.
 - There is no key revocation, expiry or trusted timestamp. The signing code has not had an independent security audit.
-- ECC, container GPU access, NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
-- CI uses stand-in `nvidia-smi` and `dcgmi` tools. Real GPU hardware, drivers and DCGM installations must be validated on the target node.
+- Memory errors can be detected only on GPUs with ECC turned on. GPUs without ECC, with ECC off or with unreadable counters, and kernel logs that do not reach back to boot, are reported as such and get no points. They do not block a Ready verdict.
+- Faults from before the last boot are not checked, and NVSwitch faults (SXid) are not read. On Windows, GPU faults are not read.
+- Container GPU access, NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
+- CI uses stand-in `nvidia-smi`, `dcgmi` and kernel log tools. Real GPU hardware, drivers and DCGM installations must be validated on the target node.
 - Redaction covers serials, usernames and IPv4 addresses by default; GPU UUIDs, PCI bus IDs and hardware fingerprints are not redacted. See the [reference](docs/reference.md#security) for details.
-- NodeProof runs `nvidia-smi` and `dcgmi` from `PATH` unless `dcgmi_path` is set. Use a trusted `PATH`, especially when running as root.
+- NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` from `PATH` unless `dcgmi_path` is set for `dcgmi`. Use a trusted `PATH`, especially when running as root.
 
 ## Documentation
 

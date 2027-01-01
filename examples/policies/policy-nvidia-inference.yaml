@@ -8,6 +8,10 @@ hard_fail:
   driver_unusable: true
   critical_dcgm_failure: true
   severe_thermal_throttle: true
+  gpu_memory_failure: true
+  uncorrected_memory_errors: true
+  gpu_recovery_required: true
+  critical_xid: true
 warnings:
   high_idle_temp_celsius: 65
   high_load_temp_celsius: 85

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{Config, GpuIdentity, HostFacts, PolicyRecord};
+use crate::{Config, GpuHealthRecord, GpuIdentity, HostFacts, PolicyRecord};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -126,6 +126,10 @@ pub struct NodeCheckRun {
     /// Raw tool output kept so a recipient can re-check the verdict.
     #[serde(default)]
     pub raw_evidence: Vec<RawEvidence>,
+    /// GPU memory errors and driver faults. Absent in runs recorded before
+    /// these checks existed and in runs that did not reach them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_health: Option<GpuHealthRecord>,
 }
 
 /// Raw output of a tool, with its own SHA-256. Evidence items that summarize
@@ -271,6 +275,7 @@ pub fn new_run(node: HostFacts, profile: String) -> NodeCheckRun {
         provenance: None,
         nonce: None,
         raw_evidence: Vec::new(),
+        gpu_health: None,
     }
 }
 

@@ -102,8 +102,8 @@ Each category gets a score from 0 to 100, weighted by profile:
 | Container/workload access | 10% | 3% | 5% |
 | Evidence completeness/freshness | 5% | 2% | 5% |
 
-Unmeasured categories are left out and the remaining weights are rescaled. Memory/ECC and
-container access are not implemented, so they are always left out.
+Unmeasured categories are left out and the remaining weights are rescaled. Container access is not
+implemented, so it is always left out.
 
 The verdict is decided in this order:
 
@@ -118,6 +118,79 @@ require a telemetry window. An unrecognized profile name is scored as inference.
 A DCGM pass counts only if `dcgmi` printed JSON, exited with status 0, ran at the required level
 or higher, and completed every test that level requires. A failed test always counts.
 
+## GPU memory and faults
+
+After the diagnostics, `check node` reads the state of GPU memory from `nvidia-smi` and GPU faults
+from the kernel log. It never resets a GPU or a counter.
+
+| Result | Category score | Hard-fail rule | Basis |
+|---|---|---|---|
+| A row remap failed, the SRAM error threshold was exceeded, 60 or more pages are retired, or 512 or more rows are remapped for uncorrectable errors | 20 | `gpu_memory_failure` | NVIDIA's return criteria: [row remapping and SRAM][rma], [page retirement][pages] |
+| Uncorrectable memory errors since the driver loaded | 20 | `uncorrected_memory_errors` | [DCGM's threshold][dcgm] is 0 |
+| The driver asks for a recovery action, such as Reset or Drain and Reset | 20 | `gpu_recovery_required` | [`nvidia-smi` manual][smi] |
+| A critical Xid since boot | 20 | `critical_xid` | [NVIDIA Xid catalog][xid] |
+| A row remap or page retirement is waiting for a reset, or 15 to 59 pages are retired | 75 | None | [Row remapping flags][flags], [page retirement][pages] |
+| A warning Xid since boot | 75 | None | [NVIDIA Xid catalog][xid] |
+| No problem, and everything below was read | 100 | None | |
+
+The worst result on any GPU sets the score. The scores themselves are NodeProof's. Each rule is on
+unless the policy sets it to `false` under `hard_fail`; the result then lowers the score only.
+
+Corrected errors, errors from before the driver was loaded, completed repairs and Xids usually
+caused by applications are listed in the report without affecting the score.
+
+### Missing evidence
+
+A clean result counts only if, for every GPU, ECC is on and its uncorrectable error counts were
+read, along with either its retired pages or its remapped rows, and the kernel log reaches back to
+boot. Otherwise the category is left out of the score, and the report says why:
+
+| Finding | Meaning |
+|---|---|
+| `memory-ecc-unsupported` | The GPU has no ECC, as with many consumer cards |
+| `memory-ecc-disabled` | ECC is turned off |
+| `memory-errors-unreadable` | The counters or repair state should exist but could not be read |
+| `gpu-fault-log-partial` | The kernel log no longer reaches back to boot |
+| `gpu-fault-log-unreadable` | The kernel log could not be read, or has no NVIDIA driver messages |
+
+Problems count even when other evidence is missing, and the report lists what is missing next to the
+score. This category is not required by any profile,
+so missing evidence does not block a Ready verdict.
+
+Turing and earlier GPUs retire pages; Ampere and later remap rows. Drivers that do not report the
+SRAM threshold or recovery action are noted as such, and the other checks still count. Counts since
+driver load restart when the driver unloads, which can happen between jobs if persistence mode is
+off.
+
+### Kernel log
+
+NodeProof runs `journalctl -k -b`, and `dmesg` if the journal does not cover the whole boot. Reading
+them usually needs root, or membership of the `systemd-journal` or `adm` group. The report shows
+how long ago the node booted, because faults from before that are not checked.
+
+Only Xid lines are saved, up to 200 lines, with process names removed. Up to 10,000 occurrences of
+each code are counted per GPU.
+
+| Class | Xid codes |
+|---|---|
+| Critical | 46, 48, 54, 62, 64, 74, 79, 95, 110, 119, 120, 136, 140, 143, 155, 156, 158, 160, 161, 166–169, 171–173, 175, 177, 179–182, 184, 185 |
+| Application | 8, 11, 13, 14, 25, 31, 32, 37–41, 43–45, 60, 66–72, 75–77, 80, 82–86, 88, 89, 96–108, 126–135, 137, 139, 141, 162, 164, 165, 170, 174, 183 |
+| Warning | All others, including 63, 92, 94, 109, 144–150 and 154 |
+
+Critical codes are those for which the catalog's immediate action is a GPU reset, support or return
+to the provider, plus 74, which DCGM treats as a failure. Xid 64 for a remap that was already
+pending is a warning, and Xid 172 for SYSLTC is listed as an application fault. A critical Xid
+counts until the node is rebooted, even if the GPU was reset.
+
+NVSwitch faults (SXid) and the Windows event log are not read.
+
+[rma]: https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/rma-policy-thresholds-for-row-remapping.html
+[pages]: https://docs.nvidia.com/deploy/dynamic-page-retirement/latest/faq.html
+[flags]: https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/error-recovery-and-response-flags.html
+[smi]: https://docs.nvidia.com/deploy/nvidia-smi/index.html
+[xid]: https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html
+[dcgm]: https://docs.nvidia.com/datacenter/dcgm/latest/reference/error-thresholds.html
+
 ## Run records
 
 Each `check node` run is saved as `<data_dir>/runs/<run-id>.json` and records:
@@ -128,6 +201,7 @@ Each `check node` run is saved as `<data_dir>/runs/<run-id>.json` and records:
   the node ID and GPU UUIDs
 - the policy and weights used, with their SHA-256
 - NodeProof, driver, CUDA and tool versions, and the SHA-256 of each binary
+- each GPU's memory error and repair state, and the Xid faults logged since boot
 - findings, evidence items with capture times, and raw tool output with its SHA-256
 - the nonce, if one was given
 
@@ -194,5 +268,7 @@ report names the signed run, receipt ID and key fingerprint, but the report itse
   Hostnames are not. GPU UUIDs, PCI bus IDs and the hardware fingerprint are never redacted.
   Review a report before sharing it.
 - **Stored runs:** files in `data_dir`, including signed runs, are not redacted. Restrict access to that directory.
-- **External tools:** NodeProof runs `nvidia-smi` and `dcgmi` from `PATH` unless `dcgmi_path` is
-  set. Use a trusted `PATH`, especially when running as root.
+- **Kernel log:** only Xid lines are saved, without process names. Other kernel messages are counted
+  and dropped.
+- **External tools:** NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` from `PATH`
+  unless `dcgmi_path` is set for `dcgmi`. Use a trusted `PATH`, especially when running as root.
