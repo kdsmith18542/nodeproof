@@ -153,7 +153,8 @@ boot. Otherwise the category is left out of the score, and the report says why:
 | `gpu-fault-log-partial` | The kernel log no longer reaches back to boot |
 | `gpu-fault-log-unreadable` | The kernel log could not be read, or has no NVIDIA driver messages |
 
-Problems count even when other evidence is missing. This category is not required by any profile,
+Problems count even when other evidence is missing, and the report lists what is missing next to the
+score. This category is not required by any profile,
 so missing evidence does not block a Ready verdict.
 
 Turing and earlier GPUs retire pages; Ampere and later remap rows. Drivers that do not report the

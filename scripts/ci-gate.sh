@@ -252,6 +252,7 @@ health_case xid_warning 0 "FAKE_XID=63, pid=1234, Row Remapper: New row marked f
 health_case xid_application 0 "FAKE_XID=31, pid=1234, name=secret-job, Ch 00000010, MMU Fault"
 health_case fault_log_partial 0 "FAKE_LOG=partial"
 health_case fault_log_denied 0 "FAKE_LOG=denied"
+health_case remap_pending_log_denied 0 "FAKE_REMAPPED=0, 0, 1, Yes, No" "FAKE_LOG=denied"
 if grep -l -e secret-job -e unrelated-kernel-line "$work"/out/*.run.json; then
   fail "a run kept kernel log text that is not about GPU faults"
 fi
@@ -363,7 +364,7 @@ case_names = [
     "older_driver", "ecc_uncorrected", "ecc_unsupported", "ecc_disabled", "ecc_unreadable",
     "remap_pending", "remap_failed", "retired_pages_limit", "recovery_required",
     "xid_critical", "xid_warning", "xid_application",
-    "fault_log_partial", "fault_log_denied",
+    "fault_log_partial", "fault_log_denied", "remap_pending_log_denied",
 ]
 cases = {name: summarise(name) for name in case_names}
 
@@ -375,6 +376,9 @@ signing = {
     name: verification(name)
     for name in ("valid", "rewritten", "tampered", "wrong_key", "wrong_nonce", "no_ml_dsa", "no_ed25519")
 }
+
+# Losing evidence must not raise the score of a node with a problem.
+assert cases["remap_pending_log_denied"]["score"] == cases["remap_pending"]["score"]
 
 # Extra checks that are not another run file.
 assert load(out / "report.json")["run"]["verdict"] == "ready"

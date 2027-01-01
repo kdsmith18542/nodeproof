@@ -14,7 +14,7 @@ use nodeproof_nvidia::{
     collect_memory_health_with_bin, collect_telemetry_window_with_bin, contains_permission_denied,
     detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info, run_dcgm_diagnostic_with_bin,
 };
-use nodeproof_report::render_run_markdown;
+use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_markdown};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -866,7 +866,7 @@ fn run() -> Result<()> {
                             detail: String::new(),
                         },
                         CategoryInput {
-                            name: "Memory/ECC/error indicators",
+                            name: MEMORY_CATEGORY,
                             weight: profile_weights.memory,
                             score: memory_score,
                             required: false,
@@ -1547,19 +1547,19 @@ fn format_category(cat: &nodeproof_core::ScoreBreakdownItem) -> String {
     let required = if cat.required { ", required" } else { "" };
     if cat.evidenced {
         format!(
-            "- {} => {} (weight {}%{required}, weighted {:.1})",
-            cat.category, cat.category_score, cat.weight_percent, cat.weighted_points
+            "- {} => {} (weight {}%{required}, weighted {:.1}){}",
+            cat.category,
+            cat.category_score,
+            cat.weight_percent,
+            cat.weighted_points,
+            missing_note(cat)
         )
     } else {
         format!(
             "- {} => not checked (weight {}%{required}, no points){}",
             cat.category,
             cat.weight_percent,
-            if cat.detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", cat.detail)
-            }
+            missing_note(cat)
         )
     }
 }

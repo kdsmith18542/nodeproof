@@ -27,7 +27,7 @@ pub struct HealthAssessment {
     pub score: Option<u32>,
     pub hard_fail: bool,
     pub findings: Vec<Finding>,
-    /// One line for the score breakdown.
+    /// What is missing, for the score breakdown; empty when nothing is.
     pub detail: String,
 }
 
@@ -81,10 +81,10 @@ pub fn assess(health: &GpuHealthRecord, rules: &HardFailRules) -> HealthAssessme
 
     let score = if b.failed {
         Some(SCORE_FAILED)
-    } else if !b.gaps.is_empty() {
-        None
     } else if b.warned {
         Some(SCORE_WARNING)
+    } else if !b.gaps.is_empty() {
+        None
     } else {
         Some(100)
     };
@@ -641,6 +641,67 @@ mod tests {
             };
             let a = run(vec![gpu], log);
             assert_eq!((a.score, a.hard_fail), (Some(20), true), "{:?}", ids(&a));
+        }
+    }
+
+    #[test]
+    fn a_warning_counts_whatever_else_is_missing() {
+        type Spoil = fn(&mut GpuMemoryHealth);
+        let gaps: [(&str, Spoil, FaultLogStatus); 6] = [
+            (
+                "memory-ecc-unsupported",
+                |g| g.ecc_mode = UnsupportedByGpu,
+                FaultLogStatus::SinceBoot,
+            ),
+            (
+                "memory-ecc-disabled",
+                |g| g.ecc_mode = Value("Disabled".to_string()),
+                FaultLogStatus::SinceBoot,
+            ),
+            (
+                "memory-errors-unreadable",
+                |g| g.uncorrected_since_load = Unreadable,
+                FaultLogStatus::SinceBoot,
+            ),
+            ("gpu-fault-log-partial", |_| {}, FaultLogStatus::Partial),
+            (
+                "gpu-fault-log-unreadable",
+                |_| {},
+                FaultLogStatus::NoDriverMessages,
+            ),
+            (
+                "gpu-fault-log-unreadable",
+                |_| {},
+                FaultLogStatus::Unreadable,
+            ),
+        ];
+        for (gap, spoil, status) in gaps {
+            let mut gpu = healthy(0);
+            spoil(&mut gpu);
+            let log = FaultLog {
+                status,
+                problem: Some("log problem".to_string()),
+                ..quiet()
+            };
+            // The gap alone earns nothing.
+            assert_eq!(run(vec![gpu.clone()], log.clone()).score, None, "{gap}");
+
+            let mut pending = gpu.clone();
+            pending.remap_pending = Value(true);
+            let mut pages = gpu.clone();
+            pages.retired_pages_single_bit = Value(15);
+            pages.retired_pages_double_bit = Value(0);
+            let mut fault = log.clone();
+            fault.xids.push(xid(63, XidClass::Warning));
+            for a in [
+                run(vec![pending], log.clone()),
+                run(vec![pages], log.clone()),
+                run(vec![gpu], fault),
+            ] {
+                assert_eq!((a.score, a.hard_fail), (Some(75), false), "{gap}");
+                assert!(ids(&a).contains(&gap), "{gap} not in {:?}", ids(&a));
+                assert!(!a.detail.is_empty(), "{gap}");
+            }
         }
     }
 

@@ -1,4 +1,20 @@
-use nodeproof_core::{FaultLogStatus, NodeCheckRun, NodeScanResult, Reading};
+use nodeproof_core::{FaultLogStatus, NodeCheckRun, NodeScanResult, Reading, ScoreBreakdownItem};
+
+pub const MEMORY_CATEGORY: &str = "Memory/ECC/error indicators";
+
+/// What a category could not check, as the end of its score line. Memory can
+/// have a score and missing evidence at once, because a problem always counts.
+pub fn missing_note(category: &ScoreBreakdownItem) -> String {
+    if category.detail.is_empty() {
+        String::new()
+    } else if !category.evidenced {
+        format!(": {}", category.detail)
+    } else if category.category == MEMORY_CATEGORY {
+        format!("; not checked: {}", category.detail)
+    } else {
+        String::new()
+    }
+}
 
 pub fn render_scan_markdown(scan: &NodeScanResult) -> String {
     format!(
@@ -42,22 +58,19 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
             let required = if category.required { ", required" } else { "" };
             if category.evidenced {
                 score_lines.push_str(&format!(
-                    "- {}: {} (weight {}%{required}, weighted {:.1})\n",
+                    "- {}: {} (weight {}%{required}, weighted {:.1}){}\n",
                     category.category,
                     category.category_score,
                     category.weight_percent,
-                    category.weighted_points
+                    category.weighted_points,
+                    missing_note(category)
                 ));
             } else {
                 score_lines.push_str(&format!(
                     "- {}: not checked (weight {}%{required}, no points){}\n",
                     category.category,
                     category.weight_percent,
-                    if category.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {}", category.detail)
-                    }
+                    missing_note(category)
                 ));
             }
         }

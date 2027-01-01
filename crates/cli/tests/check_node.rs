@@ -564,6 +564,26 @@ fn an_unreadable_fault_log_is_reported_and_adds_no_points() {
     assert!(problem.contains("not permitted"), "{problem}");
 }
 
+#[test]
+fn a_pending_repair_counts_when_the_fault_log_is_unreadable() {
+    let sandbox = Sandbox::new("health-pending-denied");
+    let output = sandbox.check(
+        &["--profile", "nvidia-inference"],
+        &[
+            ("FAKE_REMAPPED", "0, 0, 1, Yes, No"),
+            ("FAKE_LOG", "denied"),
+        ],
+    );
+    let run = saved_run(&output);
+    let memory = category(&run, "Memory/ECC/error indicators");
+    assert_eq!(memory["category_score"], 75);
+    assert_eq!(memory["evidenced"], true);
+    let note = "; not checked: the GPU fault log could not be read";
+    assert!(stdout(&output).contains(note), "{}", stdout(&output));
+    let report = stdout(&sandbox.nodeproof(&["report", "generate"], &[]));
+    assert!(report.contains(note), "{report}");
+}
+
 fn line_value(output: &Output, key: &str) -> String {
     let text = stdout(output);
     text.lines()
