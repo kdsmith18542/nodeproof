@@ -598,11 +598,15 @@ fn telemetry_sample_once(nvidia_smi_bin: &str) -> Result<(Option<f64>, Option<f6
         return Ok((None, None, None));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_telemetry_csv(&stdout))
+}
 
+/// Average temperature, power and utilization from one
+/// `nvidia-smi --query-gpu=temperature.gpu,power.draw,utilization.gpu` output.
+fn parse_telemetry_csv(stdout: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut temp_values = Vec::new();
     let mut power_values = Vec::new();
     let mut util_values = Vec::new();
-
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split(',').map(|part| part.trim()).collect();
         if let Some(temp) = parts.first().and_then(|v| v.parse::<f64>().ok()) {
@@ -615,12 +619,11 @@ fn telemetry_sample_once(nvidia_smi_bin: &str) -> Result<(Option<f64>, Option<f6
             util_values.push(util);
         }
     }
-
-    Ok((
+    (
         avg_value(&temp_values),
         avg_value(&power_values),
         avg_value(&util_values),
-    ))
+    )
 }
 
 fn detect_cuda_version_with_bin(nvidia_smi_bin: &str) -> Result<String> {
@@ -860,7 +863,7 @@ fn collect_tests(value: &Value, tests: &mut Vec<DcgmTestResult>) {
 mod tests {
     use super::{
         DcgmDiagnosticResult, DcgmDiagnosticVerdict, assess_dcgm, parse_dcgm_diagnostic_result,
-        parse_dcgm_tests, parse_inventory_csv,
+        parse_dcgm_tests, parse_inventory_csv, parse_telemetry_csv,
     };
 
     fn diag(raw: &str, level: u8, exit_code: i32) -> DcgmDiagnosticResult {
@@ -1079,6 +1082,52 @@ mod tests {
         assert_eq!(replay.tests[0].name, "pcie");
         assert_eq!(replay.tests[0].status, "pass");
         assert_eq!(replay.verdict, DcgmDiagnosticVerdict::Pass);
+    }
+
+    #[test]
+    fn golden_dcgm_level1_sample_counts_and_notes_skipped_optional() {
+        let raw = include_str!("../../../testdata/dcgm-diag-level1-sample.json");
+        let assessment = assess_dcgm(&diag(raw, 1, 0), 1);
+        assert_eq!(assessment.verdict, DcgmDiagnosticVerdict::Pass);
+        assert_eq!(assessment.score, Some(100));
+        assert_eq!(assessment.skipped_optional, vec!["nvbandwidth".to_string()]);
+    }
+
+    #[test]
+    fn golden_dcgm_skip_sample_is_unknown_not_pass() {
+        let raw = include_str!("../../../testdata/dcgm-diag-level3-skip.json");
+        let assessment = assess_dcgm(&diag(raw, 3, 0), 3);
+        assert_eq!(assessment.verdict, DcgmDiagnosticVerdict::Unknown);
+        assert_eq!(assessment.score, None);
+        assert!(
+            assessment
+                .problems
+                .iter()
+                .any(|p| p.contains("`memory` was skip"))
+        );
+        assert_eq!(assessment.skipped_optional, vec!["nvbandwidth".to_string()]);
+    }
+
+    #[test]
+    fn golden_dcgm_fail_sample_still_counts_as_failure() {
+        let raw = include_str!("../../../testdata/dcgm-diag-level3-fail.json");
+        let assessment = assess_dcgm(&diag(raw, 3, 0), 3);
+        assert_eq!(assessment.verdict, DcgmDiagnosticVerdict::Fail);
+        assert_eq!(assessment.score, Some(20));
+    }
+
+    #[test]
+    fn golden_telemetry_csv_sample_averages_and_skips_unreadable_cells() {
+        let raw = include_str!("../../../testdata/telemetry-sample.csv");
+        let (temp, power, util) = parse_telemetry_csv(raw);
+        assert!((temp.unwrap() - 46.0).abs() < 1e-9);
+        assert!((power.unwrap() - 121.166_666_666_666_67).abs() < 1e-9);
+        assert!((util.unwrap() - 4.0).abs() < 1e-9);
+
+        let (temp, power, util) = parse_telemetry_csv("N/A, 90.0, [N/A]\n45, 100.0, 2\n");
+        assert_eq!(temp, Some(45.0));
+        assert_eq!(power, Some(95.0));
+        assert_eq!(util, Some(2.0));
     }
 
     #[test]
