@@ -1,8 +1,9 @@
 # NodeProof
 
-[![CI](https://img.shields.io/github/actions/workflow/status/kdsmith18542/nodeproof/ci.yml?branch=main&label=CI)](https://github.com/kdsmith18542/nodeproof/actions/workflows/ci.yml?query=branch%3Amain)
-[![License](https://img.shields.io/github/license/kdsmith18542/nodeproof)](LICENSE)
-[![Rust 2024](https://img.shields.io/badge/Rust-2024-orange)](https://www.rust-lang.org/)
+[![CI](https://github.com/kdsmith18542/nodeproof/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kdsmith18542/nodeproof/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/kdsmith18542/nodeproof?color=blue)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-orange)](Cargo.toml)
+[![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](SECURITY.md)
 
 Readiness checks for NVIDIA GPU nodes, with reports you can inspect and exit codes you can gate on.
 

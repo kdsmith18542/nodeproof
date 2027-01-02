@@ -318,3 +318,26 @@ jobs:
       # is trusted to run in a tool whose job is supply-chain evidence.
       - run: cargo install cargo-audit --locked
       - run: cargo audit
+
+  rust_checks:
+    name: Rust checks
+    if: always()
+    needs: [coverage, audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Rust CI job to succeed
+        shell: bash
+        env:
+          COVERAGE: ${{ needs.coverage.result }}
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          set -euo pipefail
+          results=("$COVERAGE" "$AUDIT")
+          for result in "${results[@]}"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::A required CI job ended as '$result'"
+              exit 1
+            fi
+          done
+          echo "All Rust checks, packages, conformance gates and audit passed."
