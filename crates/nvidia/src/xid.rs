@@ -612,6 +612,56 @@ mod tests {
     }
 
     #[test]
+    fn golden_journal_and_dmesg_samples_parse_and_deduplicate() {
+        let mut journal = Scan {
+            command: "journalctl -k -b".to_string(),
+            ..Scan::default()
+        };
+        for line in include_str!("../../../testdata/xid-journal-sample.jsonl").lines() {
+            scan_journal_line(&mut journal, line);
+        }
+        assert!(journal.is_complete());
+        let mut dmesg = Scan {
+            command: "dmesg".to_string(),
+            ..Scan::default()
+        };
+        for line in include_str!("../../../testdata/xid-dmesg-sample.txt").lines() {
+            scan_dmesg_line(&mut dmesg, line);
+        }
+        assert!(dmesg.is_complete());
+
+        let collected = build(
+            vec![journal, dmesg],
+            &[gpu(0, "00000000:18:00.0")],
+            Some(1000),
+        );
+        assert_eq!(collected.log.status, FaultLogStatus::SinceBoot);
+        let xids = collected.log.xids;
+        assert_eq!(xids.len(), 3, "{xids:?}");
+        let critical = xids.iter().find(|xid| xid.code == 79).unwrap();
+        assert_eq!(critical.class, XidClass::Critical);
+        assert_eq!(critical.gpu_index, Some(0));
+        assert_eq!(critical.count, 1);
+        let warning = xids.iter().find(|xid| xid.code == 63).unwrap();
+        assert_eq!(warning.class, XidClass::Warning);
+        let application = xids.iter().find(|xid| xid.code == 31).unwrap();
+        assert_eq!(application.class, XidClass::Application);
+        for leaked in [
+            "secret-job",
+            "python3",
+            "unrelated-kernel-line",
+            "build@host",
+        ] {
+            assert!(
+                !collected.raw.contains(leaked),
+                "{leaked} in {}",
+                collected.raw
+            );
+        }
+        assert!(collected.raw.contains("NVRM: Xid"));
+    }
+
+    #[test]
     fn missing_tools_are_unreadable() {
         let collected = collect_fault_log_with_bins(&[], "/nonexistent/a", "/nonexistent/b");
         assert_eq!(collected.log.status, FaultLogStatus::Unreadable);
