@@ -33,7 +33,9 @@ use scoring::{CategoryInput, decide, requirements_for_profile};
 #[command(
     author,
     version,
-    about = "Node readiness checks for GPU infrastructure"
+    about = "Node readiness checks for GPU infrastructure",
+    long_about = "Read-only NVIDIA GPU node readiness checks: inventory, DCGM diagnostics, GPU memory and fault checks, container GPU access, policy scoring, signed runs and reports.",
+    after_help = "Examples:\n  nodeproof check node --profile nvidia-inference\n  nodeproof test nvidia dcgm --input testdata/dcgm-diag-sample.json\n  nodeproof report generate --run latest --format html --out report.html\n  nodeproof report verify --envelope run.json --public-key nodeproof-signing.pub.json"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -62,26 +64,32 @@ enum RedactTarget {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Collect host facts.
     Scan {
         #[command(subcommand)]
         target: ScanCommands,
     },
+    /// Run checks, score the node and save the run.
     Check {
         #[command(subcommand)]
         target: CheckCommands,
     },
+    /// Run diagnostic tools only.
     Test {
         #[command(subcommand)]
         target: TestCommands,
     },
+    /// Generate or verify reports.
     Report {
         #[command(subcommand)]
         target: ReportCommands,
     },
+    /// Print the latest run's verdict and score.
     Score {
         #[command(subcommand)]
         target: ScoreCommands,
     },
+    /// List or compare stored runs.
     Runs {
         #[command(subcommand)]
         target: RunsCommands,
@@ -91,9 +99,13 @@ enum Commands {
         #[command(subcommand)]
         target: KeysCommands,
     },
+    /// Print NVIDIA plugin status and checks.
     Plugins,
+    /// Print the effective configuration and value sources.
     Config,
+    /// Reserved for a later milestone.
     Server,
+    /// Reserved for a later milestone.
     Agent,
 }
 
@@ -2462,6 +2474,22 @@ mod tests {
     use nodeproof_core::{EvidenceItem, NodeCheckRun, Verdict};
 
     use super::{ConfigPath, config_value_sources, evaluate_evidence_staleness};
+
+    #[test]
+    fn help_lists_commands_and_examples() {
+        use clap::CommandFactory;
+        let help = super::Cli::command().render_long_help().to_string();
+        assert!(
+            help.contains("Run checks, score the node and save the run"),
+            "{help}"
+        );
+        assert!(help.contains("Reserved for a later milestone"), "{help}");
+        assert!(
+            help.contains("nodeproof check node --profile nvidia-inference"),
+            "{help}"
+        );
+        assert!(help.contains("nodeproof report verify"), "{help}");
+    }
 
     #[test]
     fn config_sources_mark_defaults_when_no_file() {
