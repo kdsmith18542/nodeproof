@@ -55,6 +55,23 @@ cargo build --release
 
 On a machine without an NVIDIA GPU, `check node` returns `Failed` (exit code 3).
 
+## Install from a release
+
+Binary archives are published on the [releases page](https://github.com/kdsmith18542/nodeproof/releases) for each tagged version. There are no binary releases yet; the first release will be `0.1.0`. Each release has archives for Linux x64, Linux ARM64, macOS Intel and Windows x64, a `.sha256` checksum beside each archive, and `sbom.cdx.json`.
+
+For a published version, download the archive and checksum, verify, extract and run:
+
+```sh
+version=0.1.0
+curl -LO "https://github.com/kdsmith18542/nodeproof/releases/download/v${version}/nodeproof_${version}_linux-amd64.tar.gz"
+curl -LO "https://github.com/kdsmith18542/nodeproof/releases/download/v${version}/nodeproof_${version}_linux-amd64.tar.gz.sha256"
+sha256sum -c "nodeproof_${version}_linux-amd64.tar.gz.sha256"
+tar -xzf "nodeproof_${version}_linux-amd64.tar.gz"
+./nodeproof --version
+```
+
+Use `shasum -a 256 -c` on macOS. The Linux x64 archive is a static `x86_64-unknown-linux-musl` binary; the other platforms use `linux-arm64`, `macos-amd64` and `windows-amd64` archive names.
+
 ## Signed runs
 
 Create a key pair once, then name the private key when you run a check:
