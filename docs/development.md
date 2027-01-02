@@ -58,8 +58,9 @@ Output goes to `artifacts/ci-gate` by default: `cases.json`, `summary.json`, `re
 |---|---|
 | `test` | `rustfmt`, Clippy, tests and CLI build on Linux x64, Linux ARM64, macOS Intel and Windows; the conformance gate on the three Unix platforms |
 | `package` | Builds and checks release archives for Linux x64/ARM64, macOS Intel and Windows; every archive is self-tested and checksummed |
+| `sbom` | Generates and validates a CycloneDX 1.5 SBOM from `Cargo.lock` |
 | `cross-verify` | Requires the conformance outputs of Linux x64, Linux ARM64 and macOS to be identical |
-| `coverage` | Checks that every platform status, conformance gate, release archive and checksum is present |
+| `coverage` | Checks that every platform status, conformance gate, release archive, checksum and SBOM is present |
 
 `.github/workflows/apple-silicon.yml` runs the Unix checks and conformance gate on an Apple silicon Mac nightly. GitHub Actions are pinned to full commit SHAs; Dependabot keeps them current.
 
@@ -74,7 +75,7 @@ nodeproof_<version>_macos-amd64.tar.gz
 nodeproof_<version>_windows-amd64.tar.gz
 ```
 
-Each archive has a `.sha256` file beside it. CI builds these from the workspace version in `Cargo.toml`; no package registry is used.
+Each archive has a `.sha256` file beside it. CI builds these from the workspace version in `Cargo.toml`; no package registry is used. The release also publishes `sbom.cdx.json`, a CycloneDX 1.5 SBOM generated from `Cargo.lock` by `scripts/release-sbom.py`.
 
 ## Releases
 
@@ -93,7 +94,7 @@ Each archive has a `.sha256` file beside it. CI builds these from the workspace 
    gh workflow run release.yml -f version=0.1.0 -f publish=true
    ```
 
-The workflow creates tag `v<version>` and a GitHub release with the archives and checksum files. A version with a suffix such as `-rc.1` is marked as a pre-release.
+The workflow creates tag `v<version>` and a GitHub release with the archives, checksum files and SBOM. A version with a suffix such as `-rc.1` is marked as a pre-release.
 
 ## Real GPU validation
 
