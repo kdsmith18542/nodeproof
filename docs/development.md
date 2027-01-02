@@ -45,7 +45,7 @@ It needs Bash and Python 3 on Linux or macOS. It checks:
 - commissioning with missing GPU memory or fault evidence, alone and together with a problem
 - container GPU access: passing, failing, unavailable runtime and disabled
 - `test nvidia dcgm`, `test nvidia container --input`, `telemetry-window`, `plugins`, `config` and `scan node`
-- JSON and Markdown reports, `score latest`, `runs list` and `runs compare`
+- JSON, Markdown and HTML reports, `score latest`, `runs list` and `runs compare`
 - `keys generate`, signed runs and `report verify`, including tampered runs, a missing signature, the wrong key and the wrong nonce
 
 Output goes to `artifacts/ci-gate` by default: `cases.json`, `summary.json`, `report.json`, `report.md` and `plugins.json`. Set `NODEPROOF_BIN` to test an existing binary without building.

@@ -9,7 +9,7 @@
 | `test nvidia dcgm [--level 1-4] [--input <FILE>]` | Run DCGM diagnostics only (default level 2), or replay saved JSON output offline |
 | `test nvidia telemetry-window [--duration 120s]` | Sample temperature, power and utilization every 5 seconds |
 | `test nvidia container [--input <FILE>]` | Run the container GPU access smoke test, or replay saved `nvidia-smi -L` output offline |
-| `report generate` | Render a saved run as Markdown or JSON |
+| `report generate` | Render a saved run as Markdown, JSON or standalone HTML |
 | `report verify` | Check a signed run with the signer's public key |
 | `keys generate --out <DIR>` | Create a signing key pair |
 | `score latest` | Print the latest run's verdict and score |
@@ -57,7 +57,7 @@ A replay is a test helper and is never used as evidence by `check node`.
 | Option | Purpose |
 |---|---|
 | `--run <RUN>` | Run ID, `latest` (default) or `previous`; includes runs saved by `test` commands |
-| `--format <FORMAT>` | `markdown` (default) or `json` |
+| `--format <FORMAT>` | `markdown` (default), `json` or `html` |
 | `--out <PATH>` | Output file; defaults to standard output |
 | `--redact <LIST>` | Comma-separated list of `hostnames`, `serials`, `usernames` and `ips` |
 | `--signing-key-env <NAME>` | Environment variable holding the secret for a keyed hash; unrelated to `--sign-key` |
@@ -243,6 +243,13 @@ inventory, and (when the output includes UUIDs) reports every host GPU UUID.
 Missing runtime or image is a warning with remediation, not a failure. Container access is not
 required by any profile. The raw output is kept in `raw_evidence` as `container.nvidia-smi-l` with
 its SHA-256.
+
+## HTML reports
+
+`report generate --format html` writes one self-contained HTML document with inline CSS, no scripts
+and no external resources. Run fields, evidence, raw tool output and metadata are HTML-escaped. The
+document includes the verdict, score breakdown, GPU memory and container sections, findings,
+evidence index, raw output and the report hash/signature metadata.
 
 ## Run records
 
