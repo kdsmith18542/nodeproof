@@ -19,12 +19,12 @@ cargo build --release --locked
 - Telemetry windows for temperature, power and utilization sampling.
 - Policy-based scoring for `nvidia-inference`, `nvidia-training` and `nvidia-commissioning`, with pinned policies, hard-fail rules and weighted category breakdowns.
 - Signed runs: `keys generate`, `check node --sign-key` and offline `report verify`. Runs are signed with Ed25519 and ML-DSA-65, and verification requires both signatures.
-- Markdown and JSON reports with redaction options, raw tool output hashes and local run history and comparison.
+- Markdown, JSON and standalone HTML reports with redaction options, raw tool output hashes and local run history and comparison.
 - Cross-platform CI on Linux x64, Linux ARM64, macOS and Windows, including a Unix conformance gate with stand-in NVIDIA tools, cross-platform release archives with SHA-256 checksums, cross-platform conformance comparison, a nightly Apple silicon workflow and a manual release workflow.
 
 ### Limitations in this release
 
-- NCCL and multi-node checks, Kubernetes/Slurm/Prometheus integration, server and agent modes, and HTML/PDF reports are not implemented.
+- NCCL and multi-node checks, Kubernetes/Slurm/Prometheus integration, server and agent modes, and PDF reports are not implemented.
 - GPU memory, fault and container GPU access checks have been tested only with stand-in tools. They do not cover faults from before the last boot, NVSwitch faults or the Windows event log.
 - CI uses stand-in `nvidia-smi`, `dcgmi` and kernel log tools rather than GPU hardware.
 - Signing keys have no revocation, expiry or trusted timestamps. Reports are not signed themselves, and unsigned stored runs are plain JSON.
