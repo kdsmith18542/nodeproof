@@ -20,6 +20,11 @@ plugins:
       dcgmi_path: auto
     nvidia_smi:
       enabled: true
+    container:
+      enabled: true
+      image: nvidia/cuda:12.4.0-base-ubuntu22.04
+      timeout_seconds: 30
+      docker_path: auto
     nccl:
       enabled: false
 

@@ -101,6 +101,25 @@ echo "dmesg: read kernel buffer failed: Operation not permitted" >&2
 exit 1
 "#;
 
+/// Stand-in `docker`. `$FAKE_CONTAINER` selects pass, fail or (default)
+/// unavailable, so the result is deterministic on every platform.
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+case "${FAKE_CONTAINER:-unavailable}" in
+  pass)
+    echo "GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-4f2c9e1a-0000-1111-2222-333344445555)"
+    exit 0
+    ;;
+  fail)
+    echo "Failed to initialize NVML: Unknown Error" >&2
+    exit 1
+    ;;
+  *)
+    echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+    exit 1
+    ;;
+esac
+"#;
+
 const LENIENT_POLICY: &str = "profile: commissioning
 score_thresholds:
   ready: 50
@@ -126,6 +145,7 @@ impl Sandbox {
         write_script(&root.join("bin/dcgmi"), FAKE_DCGMI);
         write_script(&root.join("bin/journalctl"), FAKE_JOURNALCTL);
         write_script(&root.join("bin/dmesg"), FAKE_DMESG);
+        write_script(&root.join("bin/docker"), FAKE_DOCKER);
         std::fs::write(
             root.join("nodeproof.yaml"),
             format!(
@@ -493,6 +513,10 @@ fn older_runs_are_reproduced_unchanged() {
     let sandbox = Sandbox::new("health-old-run");
     let mut old = saved_run(&sandbox.check(&[], &[]));
     old.as_object_mut().unwrap().remove("gpu_health").unwrap();
+    old.as_object_mut()
+        .unwrap()
+        .remove("container_access")
+        .unwrap();
     let rules = old["policy"]["policy"]["hard_fail"]
         .as_object_mut()
         .unwrap();
@@ -711,6 +735,114 @@ fn only_commissioning_records_the_gpu_health_requirement() {
         let run = saved_run(&sandbox.check(&["--profile", profile], &[]));
         assert!(run["policy"].get("gpu_health_required").is_none());
     }
+}
+
+#[test]
+fn container_gpu_access_passes_and_keeps_raw_output() {
+    let sandbox = Sandbox::new("container-pass");
+    let output = sandbox.check(&[], &[("FAKE_CONTAINER", "pass")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    let container = category(&run, "Container/workload access");
+    assert_eq!(container["evidenced"], true);
+    assert_eq!(container["category_score"], 100);
+    assert_eq!(run["container_access"]["status"], "passed");
+    assert_eq!(
+        run["container_access"]["gpu_lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let ids = finding_ids(&run);
+    assert!(
+        ids.contains(&"container-gpu-access-pass".to_string()),
+        "{ids:?}"
+    );
+    let raw = run["raw_evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|raw| raw["source"] == "container.nvidia-smi-l")
+        .unwrap();
+    assert!(run["evidence"].as_array().unwrap().iter().any(|ev| {
+        ev["summary"]
+            .as_str()
+            .unwrap()
+            .contains(raw["sha256"].as_str().unwrap())
+    }));
+}
+
+#[test]
+fn container_gpu_access_failure_scores_low_without_being_unchecked() {
+    let sandbox = Sandbox::new("container-fail");
+    let output = sandbox.check(&[], &[("FAKE_CONTAINER", "fail")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    let container = category(&run, "Container/workload access");
+    assert_eq!(container["evidenced"], true);
+    assert_eq!(container["category_score"], 20);
+    assert_eq!(run["container_access"]["status"], "failed");
+    assert!(finding_ids(&run).contains(&"container-gpu-access-failed".to_string()));
+}
+
+#[test]
+fn missing_container_runtime_is_a_warning_with_no_points() {
+    let sandbox = Sandbox::new("container-unavailable");
+    let output = sandbox.check(&[], &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    let container = category(&run, "Container/workload access");
+    assert_eq!(container["evidenced"], false);
+    assert_eq!(container["weighted_points"], 0.0);
+    assert_eq!(run["container_access"]["status"], "unavailable");
+    let finding = finding(&run, "container-runtime-unavailable");
+    assert!(
+        finding["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("Container Toolkit")
+    );
+}
+
+#[test]
+fn container_check_can_be_disabled_and_replays_offline() {
+    let sandbox = Sandbox::new("container-disabled");
+    let config = sandbox.root.join("nodeproof.yaml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\nplugins:\n  nvidia:\n    container:\n      enabled: false\n"),
+    )
+    .unwrap();
+    let output = sandbox.check(&[], &[("FAKE_CONTAINER", "pass")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = saved_run(&output);
+    assert!(finding_ids(&run).contains(&"container-check-disabled".to_string()));
+    assert!(run["container_access"].is_null());
+
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/nvidia-smi-L-sample.txt");
+    let replay = sandbox.nodeproof(
+        &[
+            "test",
+            "nvidia",
+            "container",
+            "--input",
+            sample.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(replay.status.code(), Some(0), "{}", stdout(&replay));
+    let payload: Value = serde_json::from_str(&stdout(&replay)).unwrap();
+    assert_eq!(payload["container_access"]["status"], "passed");
+    assert_eq!(
+        payload["container_access"]["gpu_lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 fn line_value(output: &Output, key: &str) -> String {
