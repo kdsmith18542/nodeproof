@@ -289,7 +289,7 @@ health_case commissioning_remap_failed_log_denied 3 "FAKE_REMAPPED=0, 0, 8, No, 
 export FAKE_CONTAINER=pass
 run_check container_pass 0 --profile nvidia-inference
 export FAKE_CONTAINER=fail
-run_check container_fail 0 --profile nvidia-inference
+run_check container_fail 1 --profile nvidia-inference
 unset FAKE_CONTAINER
 
 if grep -l -e secret-job -e unrelated-kernel-line "$work"/out/*.run.json; then

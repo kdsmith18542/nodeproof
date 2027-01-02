@@ -777,11 +777,12 @@ fn container_gpu_access_passes_and_keeps_raw_output() {
 fn container_gpu_access_failure_scores_low_without_being_unchecked() {
     let sandbox = Sandbox::new("container-fail");
     let output = sandbox.check(&[], &[("FAKE_CONTAINER", "fail")]);
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     let run = saved_run(&output);
     let container = category(&run, "Container/workload access");
     assert_eq!(container["evidenced"], true);
     assert_eq!(container["category_score"], 20);
+    assert_eq!(run["verdict"], "degraded");
     assert_eq!(run["container_access"]["status"], "failed");
     assert!(finding_ids(&run).contains(&"container-gpu-access-failed".to_string()));
 }
