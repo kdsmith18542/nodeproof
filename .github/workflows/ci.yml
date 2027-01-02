@@ -110,6 +110,7 @@ jobs:
         include:
           - name: linux-amd64
             os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
           - name: linux-arm64
             os: ubuntu-24.04-arm
           - name: macos-amd64
@@ -140,10 +141,26 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          cargo build --locked --release -p nodeproof
-          bin=target/release/nodeproof
-          if [ "${{ runner.os }}" = "Windows" ]; then bin="${bin}.exe"; fi
+          if [ -n "${{ matrix.target }}" ]; then
+            if [ "${{ matrix.name }}" = "linux-amd64" ]; then
+              sudo apt-get update
+              sudo apt-get install -y musl-tools
+            fi
+            rustup target add "${{ matrix.target }}"
+            cargo build --locked --release -p nodeproof --target "${{ matrix.target }}"
+            bin="target/${{ matrix.target }}/release/nodeproof"
+          else
+            cargo build --locked --release -p nodeproof
+            bin=target/release/nodeproof
+            if [ "${{ runner.os }}" = "Windows" ]; then bin="${bin}.exe"; fi
+          fi
           [ -f "$bin" ] || { echo "::error::Missing release binary $bin"; exit 1; }
+          if [ "${{ matrix.name }}" = "linux-amd64" ]; then
+            if readelf -l "$bin" | grep -q 'Requesting program interpreter'; then
+              echo "::error::Linux amd64 release binary is dynamically linked"
+              exit 1
+            fi
+          fi
 
           rm -rf dist
           mkdir -p dist
