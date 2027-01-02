@@ -81,7 +81,7 @@ Each archive has a `.sha256` file beside it. CI builds these from the workspace 
 
 `.github/workflows/release.yml` creates GitHub releases manually. It only publishes the archives built and tested by CI for the newest push to `main`.
 
-1. In a pull request, update the workspace `version` in `Cargo.toml` and add or update the section in [CHANGELOG.md](../CHANGELOG.md).
+1. In a pull request, update the workspace `version` in `Cargo.toml`, add or update the section in [CHANGELOG.md](../CHANGELOG.md), and update the README install example if the version changed.
 2. Merge, wait for CI to pass on `main`, then rehearse the release. This checks the version, CI run, packages, checksums, binary version and tag, and publishes nothing:
 
    ```sh
