@@ -19,7 +19,7 @@ pub fn missing_note(category: &ScoreBreakdownItem) -> String {
 pub fn render_scan_markdown(scan: &NodeScanResult) -> String {
     format!(
         "# NodeProof Scan Report\n\n\
-         - Verdict: unknown (scoring not implemented yet)\n\
+         - Verdict: n/a (a scan only collects host facts; `nodeproof check node` scores them)\n\
          - Profile: {}\n\
          - Collected At: {}\n\
          - Hostname: {}\n\
