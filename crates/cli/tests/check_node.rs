@@ -846,6 +846,44 @@ fn container_check_can_be_disabled_and_replays_offline() {
     );
 }
 
+#[test]
+fn html_report_is_standalone_and_escapes_untrusted_text() {
+    let sandbox = Sandbox::new("html-report");
+    let output = sandbox.check(&[], &[("FAKE_XID", "79, <script>alert(1)</script>")]);
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
+    let report = sandbox.nodeproof(&["report", "generate", "--format", "html"], &[]);
+    assert_eq!(report.status.code(), Some(0), "{}", stdout(&report));
+    let html = stdout(&report);
+    assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+    assert!(html.contains("NodeProof Report"), "{html}");
+    assert!(html.contains("1. Executive Verdict"), "{html}");
+    assert!(html.contains("GPU Memory and Faults"), "{html}");
+    assert!(html.contains("Container GPU Access"), "{html}");
+    assert!(
+        html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{html}"
+    );
+    assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+    assert!(!html.contains("<script src"), "{html}");
+
+    let out_path = sandbox.work().join("report.html");
+    let written = sandbox.nodeproof(
+        &[
+            "report",
+            "generate",
+            "--format",
+            "html",
+            "--out",
+            out_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(written.status.code(), Some(0), "{}", stdout(&written));
+    let written_html = std::fs::read_to_string(&out_path).unwrap();
+    assert!(written_html.contains("<!DOCTYPE html>"));
+    assert!(written_html.contains("report_sha256"));
+}
+
 fn line_value(output: &Output, key: &str) -> String {
     let text = stdout(output);
     text.lines()

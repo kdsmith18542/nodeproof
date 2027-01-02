@@ -313,6 +313,8 @@ inference_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], en
   --run "$inference_id" --format json --out "$out/report.json") > "$work/out/report_json.log"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error report generate \
   --run "$inference_id" --format markdown --out "$out/report.md") > "$work/out/report_md.log"
+(cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error report generate \
+  --run "$inference_id" --format html --out "$out/report.html") > "$work/out/report_html.log"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error runs list --limit 50 --json) > "$work/out/runs.json"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error runs compare --json) > "$work/out/compare.json"
 
@@ -430,6 +432,10 @@ assert load(out / "report.json")["run"]["verdict"] == "ready"
 report = (out / "report.md").read_text(encoding="utf-8")
 assert "- Verdict: Ready" in report
 assert "- Fault log: covers the time since boot" in report
+html = (out / "report.html").read_text(encoding="utf-8")
+assert html.startswith("<!DOCTYPE html>")
+assert "Executive Verdict" in html and "Container GPU Access" in html
+assert "report_sha256" in html and "<script" not in html
 assert load(src / "runs.json")
 assert "score_delta" in load(src / "compare.json")
 assert load(src / "test_dcgm.json")["diagnostic"]["verdict"] == "pass"
@@ -446,6 +452,7 @@ summary["commit"] = commit
 summary["commands"] = {
     "report_json": True,
     "report_markdown": True,
+    "report_html": True,
     "runs_list": True,
     "runs_compare": True,
     "score_latest": True,

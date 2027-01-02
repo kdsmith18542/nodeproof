@@ -16,7 +16,7 @@ use nodeproof_nvidia::{
     detect_inventory_with_bin, parse_dcgm_output, plugin_info, replay_container_output,
     run_dcgm_diagnostic_with_bin,
 };
-use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_markdown};
+use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_html, render_run_markdown};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -1411,6 +1411,50 @@ fn run() -> Result<()> {
                             println!("wrote JSON report to {}", out.display());
                         } else {
                             println!("{payload}");
+                        }
+                    }
+                    "html" => {
+                        let metadata = vec![
+                            (
+                                "schema_version".to_string(),
+                                "nodeproof-report/v0.1".to_string(),
+                            ),
+                            ("generated_at".to_string(), now_timestamp()),
+                            (
+                                "redaction".to_string(),
+                                if redaction.enabled_targets().is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    redaction.enabled_targets().join(", ")
+                                },
+                            ),
+                            (
+                                "report_sha256".to_string(),
+                                format!("{report_hash} (hash of the run data, not a signature)"),
+                            ),
+                            (
+                                "signature".to_string(),
+                                signed_info
+                                    .as_ref()
+                                    .map(Value::to_string)
+                                    .unwrap_or_else(|| "none".to_string()),
+                            ),
+                            (
+                                "keyed_hash_tag".to_string(),
+                                keyed_hash_tag
+                                    .as_ref()
+                                    .map(|tag| {
+                                        format!("{tag} (shared-secret keyed hash, not a signature)")
+                                    })
+                                    .unwrap_or_else(|| "none".to_string()),
+                            ),
+                        ];
+                        let html = render_run_html(&run, &metadata);
+                        if let Some(out) = out {
+                            std::fs::write(&out, html)?;
+                            println!("wrote HTML report to {}", out.display());
+                        } else {
+                            println!("{html}");
                         }
                     }
                     "markdown" => {

@@ -15,7 +15,7 @@ NodeProof runs `nvidia-smi` and `dcgmi`, reads GPU faults from the kernel log, s
 - **Container GPU access.** Runs `nvidia-smi -L` in a short-lived `docker run --gpus all` container using a local image, and reports missing runtimes as warnings rather than failures.
 - **Policy-based scoring.** Reports a verdict of Ready, Degraded, Risky, Failed or Unknown, with a per-category score breakdown.
 - **Signed runs.** Signs a run with Ed25519 and ML-DSA-65 (FIPS 204, post-quantum). Anyone with the signer's public key can check it offline.
-- **Inspectable reports.** Markdown and JSON output, redaction options, raw tool output hashes, policy pinning and run history.
+- **Inspectable reports.** Markdown, JSON and standalone HTML output, redaction options, raw tool output hashes, policy pinning and run history.
 - **Cross-platform CI.** Native tests and release archives on Linux x64, Linux ARM64, macOS Intel and Windows, plus Unix conformance gates and cross-platform result comparison.
 
 ## Status
@@ -28,7 +28,7 @@ Version 0.1.0, pre-release. There are no binary releases yet. CI tests the CLI w
 | DCGM diagnostics, levels 1–4 | Available |
 | Temperature and power sampling | Available |
 | Policy-based scoring and verdicts | Available |
-| Markdown and JSON reports with redaction | Available |
+| Markdown, JSON and HTML reports with redaction | Available |
 | Local run history and comparison | Available |
 | Signed runs and offline verification | Available |
 | ECC, retired-page, row-remap and Xid checks | Available, tested only with stand-in tools |
@@ -36,7 +36,7 @@ Version 0.1.0, pre-release. There are no binary releases yet. CI tests the CLI w
 | NCCL and multi-node checks | Not implemented |
 | Kubernetes, Slurm and Prometheus integration | Not implemented |
 | Server and agent modes | Not implemented |
-| HTML and PDF reports | Not implemented |
+| PDF reports | Not implemented |
 
 Checks that are not implemented are reported as "not checked" and left out of the score.
 
@@ -114,7 +114,7 @@ Commissioning can return `Ready` only if every GPU has ECC turned on and the ker
 ## Limitations
 
 - A signature proves which key signed a run and that the run has not changed since. It does not show that a neutral party checked the machine: the operator who runs the check also holds the key.
-- Signing is optional. Unsigned runs are plain JSON files that anyone with write access can edit. Markdown and JSON reports are not signed themselves; only the signed run file can be verified.
+- Signing is optional. Unsigned runs are plain JSON files that anyone with write access can edit. Markdown, JSON and HTML reports are not signed themselves; only the signed run file can be verified.
 - There is no key revocation, expiry or trusted timestamp. The signing code has not had an independent security audit.
 - Memory errors can be detected only on GPUs with ECC turned on. GPUs without ECC, with ECC off or with unreadable counters, and kernel logs that do not reach back to boot, are reported as such and get no points. They block a Ready verdict only under `nvidia-commissioning`.
 - Faults from before the last boot are not checked, and NVSwitch faults (SXid) are not read. On Windows, GPU faults are not read.
