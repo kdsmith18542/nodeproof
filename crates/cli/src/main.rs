@@ -10,9 +10,10 @@ use nodeproof_core::{
     normalize_nonce, now_timestamp, pin_policy, save_run, scan_local_node, sha256_file,
 };
 use nodeproof_nvidia::{
-    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm, collect_fault_log,
-    collect_memory_health_with_bin, collect_telemetry_window_with_bin, contains_permission_denied,
-    detect_dcgm_with_bin, detect_inventory_with_bin, parse_dcgm_output, plugin_info,
+    DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm,
+    collect_container_access_with_bin, collect_fault_log, collect_memory_health_with_bin,
+    collect_telemetry_window_with_bin, contains_permission_denied, detect_dcgm_with_bin,
+    detect_inventory_with_bin, parse_dcgm_output, plugin_info, replay_container_output,
     run_dcgm_diagnostic_with_bin,
 };
 use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_markdown};
@@ -20,6 +21,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{EnvFilter, fmt};
 
+mod container;
 mod health;
 mod scoring;
 mod signing;
@@ -167,6 +169,12 @@ enum NvidiaTestCommands {
     TelemetryWindow {
         #[arg(long, default_value = "120s")]
         duration: String,
+    },
+    Container {
+        /// Replay saved `nvidia-smi -L` output from a file instead of running
+        /// a container (GPU-free and deterministic).
+        #[arg(long)]
+        input: Option<PathBuf>,
     },
 }
 
@@ -465,6 +473,8 @@ fn run() -> Result<()> {
                 let mut dcgm_score: Option<u32> = None;
                 let mut memory_score: Option<u32> = None;
                 let mut memory_gaps = String::new();
+                let mut container_score: Option<u32> = None;
+                let mut container_detail = String::new();
                 let mut collectors_ran = false;
 
                 if !config.plugins.nvidia.enabled {
@@ -789,14 +799,70 @@ fn run() -> Result<()> {
                         remediation: None,
                     });
                 }
-                if collectors_ran {
+                if config.plugins.nvidia.enabled && config.plugins.nvidia.container.enabled {
+                    if let Some(inventory) = inventory_seen
+                        .as_ref()
+                        .filter(|inventory| inventory.available && !inventory.gpus.is_empty())
+                    {
+                        let docker_bin = resolve_docker_path(&config);
+                        let expected_uuids: Vec<String> = inventory
+                            .gpus
+                            .iter()
+                            .filter_map(|gpu| gpu.uuid.clone())
+                            .collect();
+                        let collection = collect_container_access_with_bin(
+                            &docker_bin,
+                            &config.plugins.nvidia.container.image,
+                            config.plugins.nvidia.container.timeout_seconds,
+                            inventory.gpus.len(),
+                            &expected_uuids,
+                        );
+                        let raw = RawEvidence::new("container.nvidia-smi-l", collection.raw);
+                        run.evidence.push(EvidenceItem::new(
+                            "command.docker.run",
+                            collection.command,
+                            now_timestamp(),
+                            "inferred",
+                        ));
+                        run.evidence.push(EvidenceItem::new(
+                            "nvidia.container-access",
+                            format!(
+                                "status={:?}, gpu_lines={}, raw_sha256={}",
+                                collection.record.status,
+                                collection.record.gpu_lines.len(),
+                                raw.sha256
+                            ),
+                            now_timestamp(),
+                            "observed-telemetry",
+                        ));
+                        run.raw_evidence.push(raw);
+                        let assessment = container::assess(&collection.record);
+                        container_score = assessment.score;
+                        container_detail = assessment.detail;
+                        run.findings.extend(assessment.findings);
+                        run.container_access = Some(collection.record);
+                    } else if collectors_ran {
+                        run.findings.push(Finding {
+                            id: "container-access-unchecked".to_string(),
+                            severity: FindingSeverity::Info,
+                            category: "container-access".to_string(),
+                            title: "Container GPU access not checked".to_string(),
+                            detail: "This check needs a GPU inventory.".to_string(),
+                            remediation: None,
+                        });
+                    }
+                } else if collectors_ran {
                     run.findings.push(Finding {
-                        id: "container-access-unchecked".to_string(),
+                        id: "container-check-disabled".to_string(),
                         severity: FindingSeverity::Info,
                         category: "container-access".to_string(),
-                        title: "Container GPU access not checked yet".to_string(),
-                        detail: "This category is left out of the score until a container GPU smoke test exists.".to_string(),
-                        remediation: None,
+                        title: "Container GPU access check disabled".to_string(),
+                        detail: "plugins.nvidia.container.enabled=false; the check was skipped."
+                            .to_string(),
+                        remediation: Some(
+                            "Enable plugins.nvidia.container.enabled to check GPU access from containers."
+                                .to_string(),
+                        ),
                     });
                 }
 
@@ -901,9 +967,9 @@ fn run() -> Result<()> {
                         CategoryInput {
                             name: "Container/workload access",
                             weight: profile_weights.container,
-                            score: None,
+                            score: container_score,
                             required: false,
-                            detail: String::new(),
+                            detail: container_detail,
                             gaps: String::new(),
                         },
                     ],
@@ -1186,6 +1252,106 @@ fn run() -> Result<()> {
                         std::process::exit(0);
                     }
                     std::process::exit(4);
+                }
+                NvidiaTestCommands::Container { input } => {
+                    let (record, raw_content, command_text) = match &input {
+                        Some(path) => {
+                            let raw = std::fs::read_to_string(path).with_context(|| {
+                                format!("cannot read --input {}", path.display())
+                            })?;
+                            (
+                                replay_container_output(&raw),
+                                raw,
+                                format!("replayed {}", path.display()),
+                            )
+                        }
+                        None if config.plugins.nvidia.enabled
+                            && config.plugins.nvidia.container.enabled =>
+                        {
+                            let inventory = detect_inventory_with_bin("nvidia-smi");
+                            let expected_uuids: Vec<String> = inventory
+                                .gpus
+                                .iter()
+                                .filter_map(|gpu| gpu.uuid.clone())
+                                .collect();
+                            let collection = collect_container_access_with_bin(
+                                &resolve_docker_path(&config),
+                                &config.plugins.nvidia.container.image,
+                                config.plugins.nvidia.container.timeout_seconds,
+                                inventory.gpus.len(),
+                                &expected_uuids,
+                            );
+                            (collection.record, collection.raw, collection.command)
+                        }
+                        None => (
+                            nodeproof_core::ContainerAccessRecord {
+                                runtime: "docker".to_string(),
+                                image: config.plugins.nvidia.container.image.clone(),
+                                status: nodeproof_core::ContainerAccessStatus::Unavailable,
+                                gpu_lines: Vec::new(),
+                                problem: Some("container check disabled by config".to_string()),
+                            },
+                            String::new(),
+                            "container check disabled by config".to_string(),
+                        ),
+                    };
+                    let assessment = container::assess(&record);
+                    let scan = scan_local_node(&config);
+                    let mut run = new_run(scan.node, "test-nvidia-container".to_string());
+                    if let Some(path) = &input {
+                        run.evidence.push(EvidenceItem::new(
+                            "input.container.output",
+                            format!(
+                                "replayed saved nvidia-smi -L output from {}",
+                                path.display()
+                            ),
+                            now_timestamp(),
+                            "operator-provided",
+                        ));
+                    } else {
+                        run.evidence.push(EvidenceItem::new(
+                            "command.docker.run",
+                            command_text,
+                            now_timestamp(),
+                            "inferred",
+                        ));
+                    }
+                    let raw = RawEvidence::new("container.nvidia-smi-l", raw_content);
+                    run.evidence.push(EvidenceItem::new(
+                        "nvidia.container-access",
+                        format!(
+                            "status={:?}, gpu_lines={}, raw_sha256={}",
+                            record.status,
+                            record.gpu_lines.len(),
+                            raw.sha256
+                        ),
+                        now_timestamp(),
+                        if input.is_some() {
+                            "operator-provided"
+                        } else {
+                            "observed-telemetry"
+                        },
+                    ));
+                    run.raw_evidence.push(raw);
+                    run.findings.extend(assessment.findings);
+                    run.container_access = Some(record.clone());
+                    let run_verdict = match record.status {
+                        nodeproof_core::ContainerAccessStatus::Passed => Verdict::Ready,
+                        nodeproof_core::ContainerAccessStatus::Failed => Verdict::Failed,
+                        nodeproof_core::ContainerAccessStatus::Unavailable => Verdict::Unknown,
+                    };
+                    complete_run(&mut run, assessment.score, run_verdict.clone());
+                    let run_path = save_run(&config, &run)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "container_access": &record,
+                            "score": assessment.score,
+                            "run_id": run.id,
+                            "saved_run": run_path.display().to_string(),
+                        }))?
+                    );
+                    std::process::exit(run_verdict.exit_code());
                 }
             },
         },
@@ -1472,6 +1638,15 @@ fn resolve_dcgmi_path(config: &nodeproof_core::Config) -> String {
     let configured = config.plugins.nvidia.dcgm.dcgmi_path.trim();
     if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
         "dcgmi".to_string()
+    } else {
+        configured.to_string()
+    }
+}
+
+fn resolve_docker_path(config: &nodeproof_core::Config) -> String {
+    let configured = config.plugins.nvidia.container.docker_path.trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        "docker".to_string()
     } else {
         configured.to_string()
     }
@@ -1777,6 +1952,10 @@ fn build_provenance(
     for source in gpu_health.iter().flat_map(|h| &h.fault_log.sources) {
         let name = source.split(' ').next().unwrap_or_default();
         tools.push(ToolRecord::locate(name, name));
+    }
+    if config.plugins.nvidia.enabled && config.plugins.nvidia.container.enabled {
+        let docker = resolve_docker_path(config);
+        tools.push(ToolRecord::locate("docker", docker));
     }
     ToolProvenance {
         nodeproof_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2297,6 +2476,7 @@ mod tests {
             nonce: None,
             raw_evidence: Vec::new(),
             gpu_health: None,
+            container_access: None,
         };
 
         let stale =

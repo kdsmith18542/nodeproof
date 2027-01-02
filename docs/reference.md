@@ -8,6 +8,7 @@
 | `check node` | Run a profile's checks, score them and save the run |
 | `test nvidia dcgm [--level 1-4] [--input <FILE>]` | Run DCGM diagnostics only (default level 2), or replay saved JSON output offline |
 | `test nvidia telemetry-window [--duration 120s]` | Sample temperature, power and utilization every 5 seconds |
+| `test nvidia container [--input <FILE>]` | Run the container GPU access smoke test, or replay saved `nvidia-smi -L` output offline |
 | `report generate` | Render a saved run as Markdown or JSON |
 | `report verify` | Check a signed run with the signer's public key |
 | `keys generate --out <DIR>` | Create a signing key pair |
@@ -43,6 +44,14 @@ Logs are written to standard output. Add `--log-level error` when parsing a comm
 A file has no exit status, so a replay never counts as a pass, but a failure in
 the saved output still counts as a failure.
 
+### `test nvidia container` options
+
+| Option | Purpose |
+|---|---|
+| `--input <FILE>` | Replay saved `nvidia-smi -L` output offline instead of running a container |
+
+A replay is a test helper and is never used as evidence by `check node`.
+
 ### `report generate` options
 
 | Option | Purpose |
@@ -76,6 +85,10 @@ NodeProof reads `./nodeproof.yaml` if it exists and otherwise uses built-in defa
 | `plugins.nvidia.nvidia_smi.enabled` | `true` | Enable `nvidia-smi` checks |
 | `plugins.nvidia.dcgm.enabled` | `true` | Enable DCGM checks |
 | `plugins.nvidia.dcgm.dcgmi_path` | `auto` | Path to `dcgmi`; `auto` searches `PATH` |
+| `plugins.nvidia.container.enabled` | `true` | Run the container GPU access smoke test |
+| `plugins.nvidia.container.image` | `nvidia/cuda:12.4.0-base-ubuntu22.04` | Local image used for `nvidia-smi -L`; it is never pulled |
+| `plugins.nvidia.container.timeout_seconds` | `30` | Timeout for the transient `docker run` |
+| `plugins.nvidia.container.docker_path` | `auto` | Path to `docker`; `auto` searches `PATH` |
 | `scoring.policy` | `default` | Policy file, or a directory containing `policy-<profile>.yaml` |
 | `scoring.hard_fail_on_missing_dcgm` | `false` | Return Failed when DCGM is unavailable |
 | `reports.sign` | `false` | Refuse to run `check node` without `--sign-key` (exit code 6) |
@@ -112,8 +125,8 @@ Each category gets a score from 0 to 100, weighted by profile:
 | Container/workload access | 10% | 3% | 5% |
 | Evidence completeness/freshness | 5% | 2% | 5% |
 
-Unmeasured categories are left out and the remaining weights are rescaled. Container access is not
-implemented, so it is always left out.
+Unmeasured categories are left out and the remaining weights are rescaled. Container access is
+left out when the runtime or image is unavailable, or when the check is disabled.
 
 The verdict is decided in this order:
 
@@ -210,6 +223,27 @@ NVSwitch faults (SXid) and the Windows event log are not read.
 [xid]: https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html
 [dcgm]: https://docs.nvidia.com/datacenter/dcgm/latest/reference/error-thresholds.html
 
+## Container GPU access
+
+`check node` runs `nvidia-smi -L` in a short-lived container with `docker run --rm --pull=never
+--network none --gpus all --cap-drop ALL --security-opt no-new-privileges <image> nvidia-smi -L`.
+The configured image must already exist locally; NodeProof never pulls an image and never changes
+the host Docker configuration.
+
+The pass criterion is that `nvidia-smi -L` exits 0, lists the same number of GPUs as the host
+inventory, and (when the output includes UUIDs) reports every host GPU UUID.
+
+| Result | Category score | Finding |
+|---|---|---|
+| Lists every host GPU | 100 | `container-gpu-access-pass` |
+| Runs but cannot see all host GPUs, or `nvidia-smi` fails | 20 | `container-gpu-access-failed` |
+| Missing `docker`, daemon, NVIDIA Container Toolkit, local image, permission denied or timeout | No points; category left out | `container-runtime-unavailable` |
+| Disabled with `plugins.nvidia.container.enabled: false` | No points; category left out | `container-check-disabled` |
+
+Missing runtime or image is a warning with remediation, not a failure. Container access is not
+required by any profile. The raw output is kept in `raw_evidence` as `container.nvidia-smi-l` with
+its SHA-256.
+
 ## Run records
 
 Each `check node` run is saved as `<data_dir>/runs/<run-id>.json` and records:
@@ -222,6 +256,7 @@ Each `check node` run is saved as `<data_dir>/runs/<run-id>.json` and records:
   SHA-256
 - NodeProof, driver, CUDA and tool versions, and the SHA-256 of each binary
 - each GPU's memory error and repair state, and the Xid faults logged since boot
+- the container GPU access result, image and raw `nvidia-smi -L` output when the check ran
 - findings, evidence items with capture times, and raw tool output with its SHA-256
 - the nonce, if one was given
 
@@ -290,5 +325,6 @@ report names the signed run, receipt ID and key fingerprint, but the report itse
 - **Stored runs:** files in `data_dir`, including signed runs, are not redacted. Restrict access to that directory.
 - **Kernel log:** only Xid lines are saved, without process names. Other kernel messages are counted
   and dropped.
-- **External tools:** NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` from `PATH`
-  unless `dcgmi_path` is set for `dcgmi`. Use a trusted `PATH`, especially when running as root.
+- **External tools:** NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl`, `dmesg` and (when
+  the container check is enabled) `docker` from `PATH` unless `dcgmi_path` or `docker_path`
+  is set. Use a trusted `PATH`, especially when running as root.

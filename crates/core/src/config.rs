@@ -88,6 +88,8 @@ pub struct NvidiaPluginSettings {
     #[serde(default)]
     pub nvidia_smi: NvidiaSmiSettings,
     #[serde(default)]
+    pub container: ContainerSettings,
+    #[serde(default)]
     pub nccl: NcclSettings,
 }
 
@@ -97,7 +99,31 @@ impl Default for NvidiaPluginSettings {
             enabled: true,
             dcgm: DcgmSettings::default(),
             nvidia_smi: NvidiaSmiSettings::default(),
+            container: ContainerSettings::default(),
             nccl: NcclSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_container_image")]
+    pub image: String,
+    #[serde(default = "default_container_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_auto")]
+    pub docker_path: String,
+}
+
+impl Default for ContainerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            image: default_container_image(),
+            timeout_seconds: default_container_timeout_seconds(),
+            docker_path: default_auto(),
         }
     }
 }
@@ -241,6 +267,14 @@ fn default_true() -> bool {
 
 fn default_auto() -> String {
     "auto".to_string()
+}
+
+fn default_container_image() -> String {
+    "nvidia/cuda:12.4.0-base-ubuntu22.04".to_string()
+}
+
+fn default_container_timeout_seconds() -> u64 {
+    30
 }
 
 #[cfg(test)]

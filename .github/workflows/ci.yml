@@ -315,8 +315,9 @@ jobs:
           key: ${{ runner.os }}-cargo-audit-${{ hashFiles('**/Cargo.lock') }}
 
       # cargo-audit is installed from source because no version-pinned action
-      # is trusted to run in a tool whose job is supply-chain evidence.
-      - run: cargo install cargo-audit --locked
+      # is trusted to run in a tool whose job is supply-chain evidence. The
+      # cargo cache may already provide the binary.
+      - run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
       - run: cargo audit
 
   rust_checks:

@@ -1,4 +1,7 @@
-use nodeproof_core::{FaultLogStatus, NodeCheckRun, NodeScanResult, Reading, ScoreBreakdownItem};
+use nodeproof_core::{
+    ContainerAccessStatus, FaultLogStatus, NodeCheckRun, NodeScanResult, Reading,
+    ScoreBreakdownItem,
+};
 
 pub const MEMORY_CATEGORY: &str = "Memory/ECC/error indicators";
 
@@ -125,6 +128,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
     let policy_lines = render_policy_lines(run);
     let provenance_lines = render_provenance_lines(run);
     let health_lines = render_health_lines(run);
+    let container_lines = render_container_lines(run);
 
     format!(
         "# NodeProof Report\n\n\
@@ -146,6 +150,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
          ## 3b. Tool Provenance\n{}\n\
          ## 4. Score Summary\n{}\n\
          ## 5. GPU Memory and Faults\n{}\n\
+         ## 5a. Container GPU Access\n{}\n\
          ## 10. Findings\n{}\n\
          ## 12. Evidence Index\n{}\n\
          ## 14. Appendix: Raw Command Summaries\n{}\n\
@@ -167,6 +172,7 @@ pub fn render_run_markdown(run: &NodeCheckRun) -> String {
         provenance_lines,
         score_lines,
         health_lines,
+        container_lines,
         findings_lines,
         evidence_lines,
         command_lines,
@@ -280,6 +286,28 @@ fn render_health_lines(run: &NodeCheckRun) -> String {
                 |index| format!("GPU {index}")
             )
         ));
+    }
+    out
+}
+
+fn render_container_lines(run: &NodeCheckRun) -> String {
+    let Some(record) = &run.container_access else {
+        return "- Not checked in this run\n".to_string();
+    };
+    let status = match record.status {
+        ContainerAccessStatus::Passed => "passed",
+        ContainerAccessStatus::Failed => "failed",
+        ContainerAccessStatus::Unavailable => "not checked",
+    };
+    let mut out = format!(
+        "- Runtime: {} | Image: {} | Status: {}\n",
+        record.runtime, record.image, status
+    );
+    for line in &record.gpu_lines {
+        out.push_str(&format!("  - {line}\n"));
+    }
+    if let Some(problem) = &record.problem {
+        out.push_str(&format!("- Problem: {problem}\n"));
     }
     out
 }
