@@ -1,0 +1,4 @@
+[    0.000000] Linux version 6.8.0 (build@host)
+[    9.000000] NVRM: loading NVIDIA UNIX x86_64 Kernel Module  550.54.15
+[   90.000001] NVRM: Xid (PCI:0000:18:00): 79, pid=1234, name=secret-job, GPU has fallen off the bus.
+[  102.500000] NVRM: Xid (PCI:0000:18:00): 31, pid=42, name=python3, Ch 00000010, MMU Fault

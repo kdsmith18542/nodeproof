@@ -1,0 +1,14 @@
+{
+  "tests": [
+    {
+      "name": "software",
+      "results": [{ "status": "Pass" }],
+      "test_summary": { "status": "Pass" }
+    },
+    {
+      "name": "nvbandwidth",
+      "results": [{ "status": "Skip" }],
+      "test_summary": { "status": "Skip" }
+    }
+  ]
+}
