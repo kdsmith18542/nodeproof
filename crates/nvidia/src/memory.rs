@@ -221,6 +221,22 @@ mod tests {
     }
 
     #[test]
+    fn golden_ecc_query_sample_reads_counters_and_unsupported_rows() {
+        let table = rows(include_str!("../../../testdata/nvidia-smi-memory-ecc.csv"));
+        assert_eq!(
+            cell(&table, "0", 1, parse_mode),
+            Reading::Value("Enabled".to_string())
+        );
+        assert_eq!(cell(&table, "0", 2, parse_count), Reading::Value(0));
+        assert_eq!(cell(&table, "0", 4, parse_count), Reading::Value(12));
+        assert_eq!(
+            cell(&table, "1", 1, parse_mode),
+            Reading::Value("Disabled".to_string())
+        );
+        assert_eq!(cell(&table, "1", 2, parse_count), Reading::UnsupportedByGpu);
+    }
+
+    #[test]
     fn flags_and_text_reject_anything_unexpected() {
         assert_eq!(parse_flag("Yes"), Some(true));
         assert_eq!(parse_flag("0"), Some(false));

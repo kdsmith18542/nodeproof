@@ -1,0 +1,12 @@
+{
+  "tests": [
+    { "name": "software", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "memory", "results": [{ "status": "Skip" }], "test_summary": { "status": "Skip" } },
+    { "name": "pcie", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "diagnostic", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "memory_bandwidth", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "targeted_stress", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "targeted_power", "results": [{ "status": "Pass" }], "test_summary": { "status": "Pass" } },
+    { "name": "nvbandwidth", "results": [{ "status": "Skip" }], "test_summary": { "status": "Skip" } }
+  ]
+}
