@@ -12,7 +12,8 @@ use nodeproof_core::{
 use nodeproof_nvidia::{
     DcgmDiagnosticVerdict, NvidiaInventory, TelemetrySummary, assess_dcgm, collect_fault_log,
     collect_memory_health_with_bin, collect_telemetry_window_with_bin, contains_permission_denied,
-    detect_dcgm_with_bin, detect_inventory_with_bin, plugin_info, run_dcgm_diagnostic_with_bin,
+    detect_dcgm_with_bin, detect_inventory_with_bin, parse_dcgm_output, plugin_info,
+    run_dcgm_diagnostic_with_bin,
 };
 use nodeproof_report::{MEMORY_CATEGORY, missing_note, render_run_markdown};
 use serde_json::{Map, Value, json};
@@ -156,6 +157,12 @@ enum NvidiaTestCommands {
         /// that level requires ran and `dcgmi` exited 0.
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=4))]
         level: u8,
+        /// Replay saved `dcgmi diag -j` output from a file instead of running
+        /// the diagnostic (GPU-free and deterministic). A file has no exit
+        /// status, so a replay can never count as a pass; a failure in the
+        /// output still counts as a failure.
+        #[arg(long)]
+        input: Option<PathBuf>,
     },
     TelemetryWindow {
         #[arg(long, default_value = "120s")]
@@ -1001,30 +1008,51 @@ fn run() -> Result<()> {
         },
         Commands::Test { target } => match target {
             TestCommands::Nvidia { target } => match target {
-                NvidiaTestCommands::Dcgm { level } => {
+                NvidiaTestCommands::Dcgm { level, input } => {
                     let dcgmi_bin = resolve_dcgmi_path(&config);
-                    let dcgm =
-                        if config.plugins.nvidia.enabled && config.plugins.nvidia.dcgm.enabled {
-                            detect_dcgm_with_bin(&dcgmi_bin)
-                        } else {
-                            nodeproof_nvidia::DcgmStatus {
-                                available: false,
-                                detail: "dcgm test disabled by config".to_string(),
-                            }
-                        };
-                    let diag_result = if dcgm.available {
-                        Some(run_dcgm_diagnostic_with_bin(&dcgmi_bin, level))
+                    let dcgm = if input.is_some() {
+                        nodeproof_nvidia::DcgmStatus {
+                            available: false,
+                            detail: "--input replays saved DCGM output; dcgmi was not run"
+                                .to_string(),
+                        }
+                    } else if config.plugins.nvidia.enabled && config.plugins.nvidia.dcgm.enabled {
+                        detect_dcgm_with_bin(&dcgmi_bin)
                     } else {
-                        None
+                        nodeproof_nvidia::DcgmStatus {
+                            available: false,
+                            detail: "dcgm test disabled by config".to_string(),
+                        }
+                    };
+                    let diag_result = match &input {
+                        Some(path) => {
+                            let raw = std::fs::read_to_string(path).with_context(|| {
+                                format!("cannot read --input {}", path.display())
+                            })?;
+                            Some(parse_dcgm_output(&raw, level))
+                        }
+                        None if dcgm.available => {
+                            Some(run_dcgm_diagnostic_with_bin(&dcgmi_bin, level))
+                        }
+                        None => None,
                     };
                     let scan = scan_local_node(&config);
                     let mut run = new_run(scan.node, "test-nvidia-dcgm".to_string());
-                    run.evidence.push(EvidenceItem::new(
-                        "command.dcgmi.version",
-                        format!("{dcgmi_bin} --version"),
-                        now_timestamp(),
-                        "inferred",
-                    ));
+                    if let Some(path) = &input {
+                        run.evidence.push(EvidenceItem::new(
+                            "input.dcgm.output",
+                            format!("replayed saved dcgmi output from {}", path.display()),
+                            now_timestamp(),
+                            "operator-provided",
+                        ));
+                    } else {
+                        run.evidence.push(EvidenceItem::new(
+                            "command.dcgmi.version",
+                            format!("{dcgmi_bin} --version"),
+                            now_timestamp(),
+                            "inferred",
+                        ));
+                    }
                     run.evidence.push(EvidenceItem::new(
                         "nvidia.dcgm",
                         format!("available={}", dcgm.available),
@@ -1036,7 +1064,10 @@ fn run() -> Result<()> {
                         run.raw_evidence.push(raw);
                         run.evidence.push(EvidenceItem::new(
                             "command.dcgmi.diag",
-                            format!("{dcgmi_bin} diag -r {} -j", diag.level),
+                            match &input {
+                                Some(path) => format!("replayed {}", path.display()),
+                                None => format!("{dcgmi_bin} diag -r {} -j", diag.level),
+                            },
                             now_timestamp(),
                             "inferred",
                         ));

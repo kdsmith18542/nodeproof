@@ -6,7 +6,7 @@
 |---|---|
 | `scan node [--json]` | Print host facts |
 | `check node` | Run a profile's checks, score them and save the run |
-| `test nvidia dcgm [--level 1-4]` | Run DCGM diagnostics only (default level 2) |
+| `test nvidia dcgm [--level 1-4] [--input <FILE>]` | Run DCGM diagnostics only (default level 2), or replay saved JSON output offline |
 | `test nvidia telemetry-window [--duration 120s]` | Sample temperature, power and utilization every 5 seconds |
 | `report generate` | Render a saved run as Markdown or JSON |
 | `report verify` | Check a signed run with the signer's public key |
@@ -32,6 +32,16 @@ Logs are written to standard output. Add `--log-level error` when parsing a comm
 | `--dcgm-level <1-4>` | DCGM level to run; a level below the profile's requirement does not count |
 | `--nonce <HEX>` | Value of 8 to 64 bytes supplied by the report's recipient and recorded in the run |
 | `--sign-key <FILE>` | Sign the finished run with this private key |
+
+### `test nvidia dcgm` options
+
+| Option | Purpose |
+|---|---|
+| `--level <1-4>` | Diagnostic level to run or assess; defaults to 2 |
+| `--input <FILE>` | Replay saved `dcgmi diag -j` output offline instead of running `dcgmi` |
+
+A file has no exit status, so a replay never counts as a pass, but a failure in
+the saved output still counts as a failure.
 
 ### `report generate` options
 

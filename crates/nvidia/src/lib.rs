@@ -423,6 +423,31 @@ pub fn run_dcgm_diagnostic(level: u8) -> DcgmDiagnosticResult {
     run_dcgm_diagnostic_with_bin("dcgmi", level)
 }
 
+/// Parse captured `dcgmi diag -j` output as if it had been run at `level`.
+///
+/// A file has no process exit status, so `exit_code` is `None` and
+/// [`assess_dcgm`] can never call a replay a pass: this is for deterministic,
+/// GPU-free parsing and golden tests, not for producing a verdict. A failure
+/// found in the output still counts as a failure.
+pub fn parse_dcgm_output(raw_output: &str, level: u8) -> DcgmDiagnosticResult {
+    let level = level.clamp(1, 4);
+    let permission_denied = contains_permission_denied(raw_output);
+    let (verdict, parsed_summary) = parse_dcgm_diagnostic_result(raw_output);
+    DcgmDiagnosticResult {
+        executed: !raw_output.trim().is_empty(),
+        verdict,
+        summary: format!(
+            "replayed dcgmi diag -r {level} output (no exit status available) - {parsed_summary}"
+        ),
+        raw_output: raw_output.to_string(),
+        permission_denied,
+        level,
+        exit_code: None,
+        tests: parse_dcgm_tests(raw_output),
+        parsed_json: parse_embedded_json(raw_output).is_some(),
+    }
+}
+
 pub fn run_dcgm_diagnostic_with_bin(dcgmi_bin: &str, level: u8) -> DcgmDiagnosticResult {
     let level = level.clamp(1, 4);
     let level_arg = level.to_string();
@@ -1018,6 +1043,37 @@ mod tests {
         }"#;
         let (verdict, _) = parse_dcgm_diagnostic_result(input);
         assert!(matches!(verdict, DcgmDiagnosticVerdict::Fail));
+    }
+
+    #[test]
+    fn parses_replayed_dcgm_output_without_an_exit_status() {
+        let replay = super::parse_dcgm_output(&suite(LEVEL3_PASS), 3);
+        assert_eq!(replay.level, 3);
+        assert_eq!(replay.exit_code, None);
+        assert!(replay.parsed_json);
+        assert_eq!(replay.tests.len(), LEVEL3_PASS.len());
+        let a = assess_dcgm(&replay, 3);
+        assert_eq!(a.verdict, DcgmDiagnosticVerdict::Unknown);
+        assert!(a.problems.iter().any(|p| p.contains("exit status")));
+    }
+
+    #[test]
+    fn replayed_failure_still_counts_as_a_failure() {
+        let mut tests = LEVEL3_PASS.to_vec();
+        tests[1] = ("memory", "Fail");
+        let replay = super::parse_dcgm_output(&suite(&tests), 3);
+        assert_eq!(assess_dcgm(&replay, 3).verdict, DcgmDiagnosticVerdict::Fail);
+    }
+
+    #[test]
+    fn golden_dcgm_sample_parses_offline() {
+        let raw = include_str!("../../../testdata/dcgm-diag-sample.json");
+        let replay = super::parse_dcgm_output(raw, 2);
+        assert!(replay.parsed_json);
+        assert_eq!(replay.tests.len(), 1);
+        assert_eq!(replay.tests[0].name, "pcie");
+        assert_eq!(replay.tests[0].status, "pass");
+        assert_eq!(replay.verdict, DcgmDiagnosticVerdict::Pass);
     }
 
     #[test]
