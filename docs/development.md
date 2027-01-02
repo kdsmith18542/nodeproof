@@ -74,7 +74,7 @@ nodeproof_<version>_macos-amd64.tar.gz
 nodeproof_<version>_windows-amd64.tar.gz
 ```
 
-Each archive has a `.sha256` file beside it. CI builds these from the workspace version in `Cargo.toml`; no package registry is used.
+Each archive has a `.sha256` file beside it. CI builds these from the workspace version in `Cargo.toml`; no package registry is used. The Linux x64 archive is built for `x86_64-unknown-linux-musl` as a static binary; CI rejects it if it has a dynamic interpreter.
 
 ## Releases
 
