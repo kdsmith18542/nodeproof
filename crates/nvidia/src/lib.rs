@@ -5,9 +5,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod container;
 mod memory;
 mod xid;
 
+pub use container::{
+    ContainerAccessCollection, collect_container_access_with_bin, replay_container_output,
+};
 pub use memory::{MemoryCollection, QueryOutput, collect_memory_health_with_bin};
 pub use xid::{FaultLogCollection, collect_fault_log};
 
@@ -39,6 +43,7 @@ pub fn plugin_info(enabled: bool) -> NvidiaPluginInfo {
             "telemetry-window".to_string(),
             "memory-errors".to_string(),
             "fault-log".to_string(),
+            "container-access".to_string(),
         ],
     }
 }

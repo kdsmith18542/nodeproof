@@ -1,4 +1,5 @@
 pub mod config;
+pub mod container;
 pub mod health;
 pub mod identity;
 pub mod policy;
@@ -9,6 +10,7 @@ pub use config::{
     Config, ConfigPath, NodeProofConfig, PluginSettings, RedactSettings, ReportsSettings,
     SecuritySettings, ensure_local_dirs, load_config,
 };
+pub use container::{ContainerAccessRecord, ContainerAccessStatus};
 pub use health::{
     FaultLog, FaultLogStatus, GpuHealthRecord, GpuMemoryHealth, Reading, XidClass, XidRecord,
 };

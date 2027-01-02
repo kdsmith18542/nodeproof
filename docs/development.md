@@ -24,7 +24,7 @@ cargo test --locked --workspace
 cargo build --release --locked
 ```
 
-The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` shell scripts and run on Unix platforms; unit tests, including signing and verification, run everywhere. The signing tests include the Project Wycheproof ML-DSA-65 vectors and a stored signed run that every version must accept.
+The tests need no GPU or network access once dependencies are downloaded. The end-to-end CLI tests use stand-in `nvidia-smi`, `dcgmi`, `journalctl`, `dmesg` and `docker` shell scripts and run on Unix platforms; unit tests, including signing and verification, run everywhere. The signing tests include the Project Wycheproof ML-DSA-65 vectors and a stored signed run that every version must accept.
 
 ## Conformance gate
 
@@ -43,7 +43,8 @@ It needs Bash and Python 3 on Linux or macOS. It checks:
 - missing DCGM and missing GPU paths
 - GPU memory errors and faults: healthy, failing, pending repair, no ECC, ECC off, unreadable, older drivers, and a partial or unreadable kernel log
 - commissioning with missing GPU memory or fault evidence, alone and together with a problem
-- `test nvidia dcgm`, `telemetry-window`, `plugins`, `config` and `scan node`
+- container GPU access: passing, failing, unavailable runtime and disabled
+- `test nvidia dcgm`, `test nvidia container --input`, `telemetry-window`, `plugins`, `config` and `scan node`
 - JSON and Markdown reports, `score latest`, `runs list` and `runs compare`
 - `keys generate`, signed runs and `report verify`, including tampered runs, a missing signature, the wrong key and the wrong nonce
 

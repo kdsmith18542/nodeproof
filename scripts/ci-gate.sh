@@ -159,8 +159,26 @@ echo "dmesg: read kernel buffer failed: Operation not permitted" >&2
 exit 1
 EOF
 
-chmod +x "$work/bin/nvidia-smi" "$work/bin/dcgmi" "$work/bin/journalctl" "$work/bin/dmesg"
-cp "$work/bin/nvidia-smi" "$work/bin/journalctl" "$work/bin/dmesg" "$work/bin-nodcgm/"
+cat > "$work/bin/docker" <<'EOF'
+#!/bin/sh
+case "${FAKE_CONTAINER:-unavailable}" in
+  pass)
+    echo "GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-4f2c9e1a-0000-1111-2222-333344445555)"
+    exit 0
+    ;;
+  fail)
+    echo "Failed to initialize NVML: Unknown Error" >&2
+    exit 1
+    ;;
+  *)
+    echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+    exit 1
+    ;;
+esac
+EOF
+
+chmod +x "$work/bin/nvidia-smi" "$work/bin/dcgmi" "$work/bin/journalctl" "$work/bin/dmesg" "$work/bin/docker"
+cp "$work/bin/nvidia-smi" "$work/bin/journalctl" "$work/bin/dmesg" "$work/bin/docker" "$work/bin-nodcgm/"
 
 cat > "$work/nodeproof.yaml" <<EOF
 nodeproof:
@@ -266,6 +284,14 @@ health_case commissioning_log_denied 4 "FAKE_LOG=denied"
 health_case commissioning_remap_pending 0 "FAKE_REMAPPED=0, 0, 1, Yes, No"
 health_case commissioning_remap_pending_log_denied 4 "FAKE_REMAPPED=0, 0, 1, Yes, No" "FAKE_LOG=denied"
 health_case commissioning_remap_failed_log_denied 3 "FAKE_REMAPPED=0, 0, 8, No, Yes" "FAKE_LOG=denied"
+
+# Container GPU access: pass, GPU error, and the default unavailable runtime.
+export FAKE_CONTAINER=pass
+run_check container_pass 0 --profile nvidia-inference
+export FAKE_CONTAINER=fail
+run_check container_fail 1 --profile nvidia-inference
+unset FAKE_CONTAINER
+
 if grep -l -e secret-job -e unrelated-kernel-line "$work"/out/*.run.json; then
   fail "a run kept kernel log text that is not about GPU faults"
 fi
@@ -275,6 +301,8 @@ fi
   > "$work/out/test_dcgm.json" 2> "$work/out/test_dcgm.err" || fail "test nvidia dcgm failed"
 (cd "$work/work" && PATH="$check_path" "$bin" --config "$work/nodeproof.yaml" --log-level error test nvidia telemetry-window --duration 1s) \
   > "$work/out/test_telemetry.json" 2> "$work/out/test_telemetry.err" || fail "test nvidia telemetry-window failed"
+(cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error test nvidia container --input "$root/testdata/nvidia-smi-L-sample.txt") \
+  > "$work/out/test_container.json" 2> "$work/out/test_container.err" || fail "test nvidia container replay failed"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error plugins) > "$work/out/plugins.json"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error config) > "$work/out/config.json"
 (cd "$work/work" && "$bin" --config "$work/nodeproof.yaml" --log-level error scan node --json) > "$work/out/scan.json"
@@ -373,7 +401,7 @@ def summarise(name):
 case_names = [
     "inference", "commissioning", "commissioning_no_telemetry",
     "dcgm_skip", "dcgm_error", "dcgm_fail", "legacy_inventory",
-    "missing_dcgm", "no_gpu", "signed",
+    "missing_dcgm", "no_gpu", "signed", "container_pass", "container_fail",
     "older_driver", "ecc_uncorrected", "ecc_unsupported", "ecc_disabled", "ecc_unreadable",
     "remap_pending", "remap_failed", "retired_pages_limit", "recovery_required",
     "xid_critical", "xid_warning", "xid_application",
@@ -406,6 +434,9 @@ assert load(src / "runs.json")
 assert "score_delta" in load(src / "compare.json")
 assert load(src / "test_dcgm.json")["diagnostic"]["verdict"] == "pass"
 assert load(src / "test_telemetry.json")["summary"]["available"] is True
+assert load(src / "test_container.json")["container_access"]["status"] == "passed"
+assert cases["container_pass"]["categories"][-2]["category_score"] == 100
+assert cases["container_fail"]["categories"][-2]["category_score"] == 20
 
 canonical = {"schema_version": "nodeproof-ci-gate/2", "cases": cases, "signing": signing}
 (out / "cases.json").write_text(json.dumps(canonical, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -420,6 +451,7 @@ summary["commands"] = {
     "score_latest": True,
     "test_dcgm": True,
     "test_telemetry": True,
+    "test_container": True,
     "keys_generate": True,
     "report_verify": True,
 }

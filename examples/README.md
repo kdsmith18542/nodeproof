@@ -1,6 +1,6 @@
 # Examples
 
-- [`configs/nodeproof.yaml`](configs/nodeproof.yaml): a local configuration with data and report directories, NVIDIA plugins, redaction and report settings.
+- [`configs/nodeproof.yaml`](configs/nodeproof.yaml): a local configuration with data and report directories, NVIDIA plugins (including the local container image for the GPU access check), redaction and report settings.
 - [`policies/policy-nvidia-inference.yaml`](policies/policy-nvidia-inference.yaml): thresholds and warnings for the default inference profile.
 - [`policies/policy-nvidia-training.yaml`](policies/policy-nvidia-training.yaml): a training profile with stricter thresholds and warning limits.
 - [`policies/policy-commissioning.yaml`](policies/policy-commissioning.yaml): a commissioning profile with the strictest thresholds for pre-production handoff checks. The profile also requires complete GPU memory and fault checks.

@@ -12,6 +12,7 @@ NodeProof runs `nvidia-smi` and `dcgmi`, reads GPU faults from the kernel log, s
 - **GPU inventory and identity.** Records GPU name, UUID, serial, PCI bus ID, VBIOS version, driver version and memory total.
 - **Evidence-based DCGM checks.** A DCGM pass counts only when the output is JSON, `dcgmi` exited 0, the required level ran, and every required test completed.
 - **GPU memory and fault checks.** Reads ECC error counts, retired pages, remapped rows, the driver's recovery action and the Xid faults logged since boot.
+- **Container GPU access.** Runs `nvidia-smi -L` in a short-lived `docker run --gpus all` container using a local image, and reports missing runtimes as warnings rather than failures.
 - **Policy-based scoring.** Reports a verdict of Ready, Degraded, Risky, Failed or Unknown, with a per-category score breakdown.
 - **Signed runs.** Signs a run with Ed25519 and ML-DSA-65 (FIPS 204, post-quantum). Anyone with the signer's public key can check it offline.
 - **Inspectable reports.** Markdown and JSON output, redaction options, raw tool output hashes, policy pinning and run history.
@@ -31,7 +32,7 @@ Version 0.1.0, pre-release. There are no binary releases yet. CI tests the CLI w
 | Local run history and comparison | Available |
 | Signed runs and offline verification | Available |
 | ECC, retired-page, row-remap and Xid checks | Available, tested only with stand-in tools |
-| Container GPU access check | Not implemented |
+| Container GPU access check | Available, tested only with stand-in tools |
 | NCCL and multi-node checks | Not implemented |
 | Kubernetes, Slurm and Prometheus integration | Not implemented |
 | Server and agent modes | Not implemented |
@@ -105,6 +106,7 @@ Commissioning can return `Ready` only if every GPU has ECC turned on and the ker
 | What the node and its GPUs are | `nvidia-smi` inventory and a node ID derived from the machine ID |
 | What the vendor tools returned | Raw output is kept in the run file and indexed by SHA-256; provenance records the tool paths and binary hashes |
 | Whether GPU memory or the driver reported errors | ECC counters, repair state and recovery action from `nvidia-smi`; Xid faults since boot from the kernel log |
+| Whether containers can see the GPUs | `nvidia-smi -L` in a short-lived `docker run --gpus all` container; missing runtime or image is reported without points |
 | Why a verdict was reached | Findings and the weighted category breakdown, scored with a pinned policy |
 | Who signed the run, and that it has not changed since | `report verify` with the signer's public key, for runs signed with `--sign-key` |
 | Whether the evidence is complete | Required categories must be measured; missing or skipped DCGM tests do not count as passes |
@@ -116,10 +118,11 @@ Commissioning can return `Ready` only if every GPU has ECC turned on and the ker
 - There is no key revocation, expiry or trusted timestamp. The signing code has not had an independent security audit.
 - Memory errors can be detected only on GPUs with ECC turned on. GPUs without ECC, with ECC off or with unreadable counters, and kernel logs that do not reach back to boot, are reported as such and get no points. They block a Ready verdict only under `nvidia-commissioning`.
 - Faults from before the last boot are not checked, and NVSwitch faults (SXid) are not read. On Windows, GPU faults are not read.
-- Container GPU access, NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
-- CI uses stand-in `nvidia-smi`, `dcgmi` and kernel log tools. Real GPU hardware, drivers and DCGM installations must be validated on the target node.
+- NCCL and the integrations listed above are not implemented yet; unimplemented checks are reported as "not checked" and left out of the score.
+- The container GPU access check needs Docker, the NVIDIA Container Toolkit and a local image (the configured image is never pulled).
+- CI uses stand-in `nvidia-smi`, `dcgmi`, `docker` and kernel log tools. Real GPU hardware, drivers, Docker, the NVIDIA Container Toolkit and DCGM installations must be validated on the target node.
 - Redaction covers serials, usernames and IPv4 addresses by default; GPU UUIDs, PCI bus IDs and hardware fingerprints are not redacted. See the [reference](docs/reference.md#security) for details.
-- NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl` and `dmesg` from `PATH` unless `dcgmi_path` is set for `dcgmi`. Use a trusted `PATH`, especially when running as root.
+- NodeProof runs `nvidia-smi`, `dcgmi`, `journalctl`, `dmesg` and, when the container check is enabled, `docker` from `PATH` unless `dcgmi_path` or `docker_path` is set. Use a trusted `PATH`, especially when running as root.
 
 ## Documentation
 
